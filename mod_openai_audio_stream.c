@@ -394,7 +394,8 @@ static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch
                 const char *playback_sampling_str = NULL;
                 switch_bool_t start_muted = SWITCH_FALSE;
                 switch_media_bug_flag_t flags = SMBF_READ_STREAM;
-                flags |= SMBF_WRITE_REPLACE;
+                /* Insert playback before existing recorders and other write-audio consumers. */
+                flags |= SMBF_WRITE_REPLACE | SMBF_FIRST;
                 flags |= SMBF_ONE_ONLY;
                 if (0 == strcmp(argv[3], "mixed")) {
                     flags |= SMBF_WRITE_STREAM;

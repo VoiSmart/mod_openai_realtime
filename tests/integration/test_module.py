@@ -713,6 +713,15 @@ class ModuleIntegrationTest(ModuleIntegrationBase):
         self.assert_recording_contains_tone(sent["frequency"], sent["duration_seconds"])
         self.stop_stream()
 
+    def test_recording_started_before_stream_includes_playback(self):
+        self.start_recording("record-before-stream")
+        self.start_stream()
+        sent = self.trigger_response("audio-response-sent")
+        wait_for_realtime_playback(sent["duration_seconds"])
+        self.stop_recording()
+        self.assert_recording_contains_tone(sent["frequency"], sent["duration_seconds"])
+        self.stop_stream()
+
     def test_audio_delta_without_response_id_reaches_channel(self):
         self.start_stream(f"{MOCK_URL}/no-response-id")
         self.start_recording("no-response-id")

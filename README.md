@@ -256,6 +256,9 @@ Attaches a media bug and starts streaming PCM16 audio to the WebSocket server. T
 - Official OpenAI Realtime PCM uses `audio/pcm` at a fixed 24 kHz rate, so the module defaults both rates to `24k`; mono is recommended. Compatible backends using standard JSON events or raw audio can override either rate. Set `playback-rate` to the rate sent by the backend to avoid pitch or speed distortion from incorrect resampling.
 - See [Raw Audio Mode](#raw-audio-mode) for the backend contract, including required JSON control events such as `response.output_audio.done`.
 
+Playback is inserted before existing recorders so they capture the backend's audio too. Other audio modifiers
+that run after the module can mix with or replace its output, including `uuid_displace`.
+
 ```text
 uuid_raw_audio_stream <uuid> start <ws-uri> <mix-type> [<send-rate>] [<playback-rate>] [mute_user]
 ```
