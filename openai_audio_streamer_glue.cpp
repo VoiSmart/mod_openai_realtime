@@ -120,7 +120,7 @@ class AudioStreamer {
         if (config.heartbeat_seconds)
             webSocket.setPingInterval(config.heartbeat_seconds);
 
-        // Per-message deflate is enabled by default.
+        // IXWebSocket offers per-message deflate only when enabled, which the module never does: this is a no-op.
         if (config.disable_per_message_deflate)
             webSocket.disablePerMessageDeflate();
 

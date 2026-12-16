@@ -120,7 +120,7 @@ controller when creating streams with different settings on the same channel.
 
 | Variable                               | Description                                             | Default |
 | -------------------------------------- | ------------------------------------------------------- | ------- |
-| STREAM_MESSAGE_DEFLATE                 | true or 1, disables per message deflate                 | off     |
+| STREAM_MESSAGE_DEFLATE                 | accepted for compatibility; no effect, because per-message deflate is never negotiated | off     |
 | STREAM_HEART_BEAT                      | number of seconds (1 to 3600), interval to send the heart beat | off     |
 | STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket payloads, URI details and final JSON in module logs; captured when the stream starts | off     |
 | STREAM_BUFFER_SIZE                     | buffer duration in milliseconds, divisible by 20, max 1000 | 20      |
@@ -134,7 +134,8 @@ controller when creating streams with different settings on the same channel.
 | STREAM_OPENAI_API_KEY                  | OpenAI API key used for official OpenAI endpoints       | none    |
 | STREAM_RAW_AUDIO                       | true or 1, deprecated legacy raw-mode switch for `uuid_openai_audio_stream` | false   |
 
-- Per-message deflate is enabled by default; set `STREAM_MESSAGE_DEFLATE=true` to disable it.
+- The module never offers per-message deflate, so messages are sent uncompressed and `STREAM_MESSAGE_DEFLATE`
+  has no effect. The variable is still accepted, so existing dialplans keep working.
 - `STREAM_HEART_BEAT` keeps otherwise idle connections active through intermediaries such as load balancers.
 - `STREAM_SUPPRESS_LOG=true` suppresses WebSocket payloads, URI details and final JSON in module logs without
   suppressing events. An active stream keeps the value captured when it started; changing the channel variable takes
