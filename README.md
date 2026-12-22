@@ -119,9 +119,9 @@ start; later changes do not affect a running stream, even when it reconnects. Ot
 
 | Variable                               | Description                                             | Default |
 | -------------------------------------- | ------------------------------------------------------- | ------- |
-| STREAM_MESSAGE_DEFLATE                 | no effect: messages are always sent uncompressed | off     |
+| STREAM_MESSAGE_DEFLATE                 | no effect: messages are always sent uncompressed        | off     |
 | STREAM_HEART_BEAT                      | number of seconds (1 to 3600), interval to send the heart beat | off     |
-| STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket and `send_json` payloads in module logs | off     |
+| STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket and `send_json` payloads in module logs, not in events | off     |
 | STREAM_BUFFER_SIZE                     | buffer duration in milliseconds, divisible by 20, max 1000 | 20      |
 | STREAM_EXTRA_HEADERS                   | JSON object for additional headers in string format; merged with the Authorization header when STREAM_OPENAI_API_KEY is set (Authorization takes precedence) | none    |
 | STREAM_NO_RECONNECT                    | true or 1, disables automatic WebSocket reconnection; after a close, an active stream drains queued playback before stopping, while a paused stream stops immediately | off     |
@@ -134,7 +134,6 @@ start; later changes do not affect a running stream, even when it reconnects. Ot
 | STREAM_RAW_AUDIO                       | true or 1, deprecated legacy raw-mode switch for `uuid_openai_audio_stream` | false   |
 
 - `STREAM_HEART_BEAT` keeps otherwise idle connections active through intermediaries such as load balancers.
-- `STREAM_SUPPRESS_LOG=true` suppresses WebSocket and `send_json` payloads in module logs without suppressing events.
 - `STREAM_BUFFER_SIZE` is the duration of each caller-audio chunk sent to the backend. It defaults to the 20 ms FreeSWITCH frame duration.
 - Authenticate official OpenAI endpoints with `STREAM_OPENAI_API_KEY` or an `Authorization` header in
   `STREAM_EXTRA_HEADERS`. Compatible backends may use their own headers or require no authentication.
@@ -280,8 +279,8 @@ A compliant custom backend using raw audio mode must:
 ### Multiple streams on one channel
 
 Use `stream=<name>` to select a stream on the channel. Names contain 1–64 lowercase ASCII letters, digits,
-underscores or hyphens. Omitting the selector addresses `default`; `stream=default` is an explicit alias for it. Names are shared by both API families and can be reused after the stream stops.
-The `list` command is the exception: without a selector it lists all streams on the channel.
+underscores or hyphens. Without a selector, commands address the stream named `default`, except `list`, which returns
+all streams. Names are shared by both API families and can be reused after the stream stops.
 
 The optional start argument `send`, `recv` or `both` selects the audio direction, from FreeSWITCH's perspective:
 
@@ -321,10 +320,8 @@ Barge-in is per stream: to interrupt playback here, the speech backend must send
 `input_audio_buffer.speech_started` on its own connection. The same event from the capture backend has no effect on
 `speaker`.
 
-Every control command acts only on the selected stream. Pause and mute cannot enable a direction disabled at start;
-`mute all` and `unmute all` affect the stream's enabled directions. Explicitly muting or unmuting a disabled direction
-returns `-ERR`. Barge-in, reconnection and terminal close affect only that stream. Hangup closes all streams.
-Each stream uses its own WebSocket thread, capture buffers and playback state; resource use grows with stream count.
+Reconnection and terminal close are per stream too; hangup closes all of them. Muting or unmuting a direction disabled
+at start returns `-ERR`, while `mute all` and `unmute all` affect only the enabled ones.
 
 ### Commands
 
@@ -433,13 +430,13 @@ The response is `+OK` followed by a JSON array, for example:
 `connected` reports whether the WebSocket is open. `paused`, `send_muted` and `recv_muted` report the stream's
 control state; a disabled direction always has its mute field set to `false`. Pause and mute do not change
 `direction` or release playback ownership. These values are a snapshot and may change immediately after the
-command. Array order is unspecified, and new fields may be added: ignore unknown ones. Connection URIs, headers, credentials and payloads are not included.
+command. Array order is unspecified, and new fields may be added: ignore unknown ones. Connection URIs, headers,
+credentials and payloads are not included.
 
 ### Command responses
 
-Successful commands return `+OK Success`; `list` returns `+OK` followed by its JSON array.
-Failures return one `-ERR` line with a reason and, once
-validated, the selected stream name. A playback conflict also identifies the stream that owns playback:
+Successful commands return `+OK Success`; `list` returns `+OK` followed by its JSON array. Failures return one `-ERR`
+line with a reason and, once validated, the selected stream name:
 
 ```text
 -ERR Stream not found [stream=transcription]

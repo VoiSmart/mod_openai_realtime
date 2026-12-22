@@ -63,14 +63,11 @@ ctest --test-dir build/tests --output-on-failure -R '^python$'
 Calls use FreeSWITCH's `null/` endpoint. Assertions inspect APIs, ESL events, backend messages, logs, and PCM16
 recordings to cover JSON/raw transport, playback/resampling, interruptions, pause/mute, stereo capture,
 reconnects, API errors, invalid input, headers, and logging. Lifecycle tests cover overlapping stop/hangup,
-simultaneous terminal closes on a bridged call, unload refusal with active streams, and unload/reload after stop. A test-only preload probe controls race timing;
-it is not shipped with the module. Lifecycle checks exercise both default and named streams.
+simultaneous terminal closes on a bridged call, unload refusal with active streams, and unload/reload after stop. A
+test-only preload probe controls race timing; it is not shipped with the module.
 
-Named-stream tests in `integration/test_stream_instances.py` cover three simultaneous backends, per-stream
-controls/settings/events/files, start-config isolation and validation, disabled audio directions, playback ownership,
-and isolated close/hangup. Start-config tests check every key against the behavior it controls: credentials and
-headers, capture buffering, reconnects, heartbeats, log suppression, debug files, and TLS.
-Stream-list tests check filters, current state, credential privacy, unrelated media bugs, reconnects, and name reuse.
+Named streams and start configs are covered in `integration/test_stream_instances.py`, and `list` in
+`integration/test_stream_list.py`.
 
 `integration/run.sh` starts the mock with `--tls-dir`: it generates a throwaway CA in `/tmp/mod-openai-mock-tls` and
 serves WSS on ports 18443 (certificate for `localhost`), 18444 (certificate for another name), and 18445 (another
