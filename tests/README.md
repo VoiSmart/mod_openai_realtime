@@ -63,7 +63,7 @@ ctest --test-dir build/tests --output-on-failure -R '^python$'
 Calls use FreeSWITCH's `null/` endpoint. Assertions inspect APIs, ESL events, backend messages, logs, and PCM16
 recordings to cover JSON/raw transport, playback/resampling, interruptions, pause/mute, stereo capture,
 reconnects, API errors, invalid input, headers, and logging. Lifecycle tests cover overlapping stop/hangup,
-unload refusal with active streams, and unload/reload after stop. A test-only preload probe controls race timing;
+simultaneous terminal closes on a bridged call, unload refusal with active streams, and unload/reload after stop. A test-only preload probe controls race timing;
 it is not shipped with the module. Lifecycle checks exercise both default and named streams.
 
 Named-stream tests in `integration/test_stream_instances.py` cover three simultaneous backends, per-stream

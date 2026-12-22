@@ -246,6 +246,18 @@ class AudioStreamer {
         m_notify(session, m_streamName.c_str(), EVENT_OPENAI_SPEECH_STOPPED, payload);
     }
 
+    void disconnect() noexcept {
+        if (!m_started.exchange(false)) {
+            return;
+        }
+        try {
+            webSocket.stop();
+        } catch (const std::exception& e) {
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%s) failed to stop WebSocket thread: %s\n",
+                              m_logId.c_str(), e.what());
+        }
+    }
+
   private:
     void handleWebSocketMessage(const ix::WebSocketMessagePtr& message) {
         switch (message->type) {
@@ -752,18 +764,6 @@ class AudioStreamer {
         }
     }
 
-    void disconnect() noexcept {
-        if (!m_started.exchange(false)) {
-            return;
-        }
-        try {
-            webSocket.stop();
-        } catch (const std::exception& e) {
-            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%s) failed to stop WebSocket thread: %s\n",
-                              m_logId.c_str(), e.what());
-        }
-    }
-
     // For all write methods, success means the payload was accepted by the WebSocket client while
     // connected; delivery to the server is not confirmed.
     bool writeAudioDelta(const uint8_t *buffer, size_t len) {
@@ -1090,6 +1090,13 @@ struct SessionContext {
         }
     }
 };
+
+bool is_detached(private_t *tech_pvt) {
+    switch_mutex_lock(tech_pvt->mutex);
+    const bool detached = tech_pvt->bug == nullptr;
+    switch_mutex_unlock(tech_pvt->mutex);
+    return detached;
+}
 
 bool find_session_context(switch_core_session_t *session, const char *bug_name, const char *operation,
                           SessionContext& context, stream_error_t *error) {
@@ -2084,13 +2091,17 @@ switch_bool_t write_frame(switch_core_session_t *session, switch_media_bug_t *bu
     return SWITCH_TRUE;
 }
 
-void stream_session_close(switch_core_session_t *session, void *user_data) {
+switch_bool_t stream_session_close(switch_core_session_t *session, void *user_data) {
     auto *tech_pvt = static_cast<private_t *>(user_data);
     switch_channel_t *channel = switch_core_session_get_channel(session);
 
     // FreeSWITCH can invoke CLOSE under bug_rwlock. Never acquire the API lifecycle
     // lock here: start/stop hold it while entering FreeSWITCH's media-bug functions.
     switch_mutex_lock(tech_pvt->mutex);
+    if (!tech_pvt->bug) {
+        switch_mutex_unlock(tech_pvt->mutex);
+        return SWITCH_FALSE;
+    }
     flush_capture_residue(tech_pvt);
     if (switch_channel_get_private(channel, tech_pvt->bug_name) == tech_pvt) {
         switch_channel_set_private(channel, tech_pvt->bug_name, nullptr);
@@ -2112,6 +2123,7 @@ void stream_session_close(switch_core_session_t *session, void *user_data) {
     tech_pvt->bug = nullptr;
     destroy_tech_pvt(tech_pvt);
     switch_mutex_unlock(tech_pvt->mutex);
+    return SWITCH_TRUE;
 }
 
 switch_status_t stream_session_cleanup(switch_core_session_t *session, const char *bug_name, const char *text,
@@ -2135,18 +2147,24 @@ switch_status_t stream_session_cleanup(switch_core_session_t *session, const cha
         if (text && *text) {
             status = stream_session_send_json(session, bug_name, text, &payload_error);
         }
+        // Wait for the closing handshake here: in CLOSE it would hold bug_rwlock and stall audio for the
+        // whole channel, including its other streams.
+        if (AudioStreamer *streamer = audio_streamer(tech_pvt)) {
+            streamer->disconnect();
+        }
     }
 
     // Removal by function avoids dereferencing a bug that a concurrent hangup may
     // already have destroyed. API serialization prevents removing a new stream.
     switch_core_media_bug_remove_all_function(session, bug_name);
-    switch_mutex_lock(tech_pvt->mutex);
-    const bool removed = tech_pvt->bug == nullptr;
+    // After a terminal close, the read thread may have unlinked the bug already without finishing CLOSE.
+    bool removed = is_detached(tech_pvt);
+    for (int attempt = 0; !removed && attempt < 100; ++attempt) {
+        switch_yield(5000);
+        removed = is_detached(tech_pvt);
+    }
     if (!removed) {
         switch_atomic_set(&tech_pvt->audio_paused, was_paused);
-    }
-    switch_mutex_unlock(tech_pvt->mutex);
-    if (!removed) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                           "stream_session_cleanup: failed to remove media bug\n");
         return stream_fail(error, "Failed to stop stream");

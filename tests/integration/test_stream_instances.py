@@ -753,6 +753,25 @@ class StreamInstancesTest(ModuleIntegrationBase):
         self.command("private", f"stop {payload}", expected_error="Stream not found")
         self.assertNotIn(payload, "\n".join(self.module_log_lines()))
 
+    def test_stopping_a_stream_does_not_stall_the_others(self):
+        self.start_read_tone()
+        self.start_stream(f"{MOCK_URL}/survivor", stream="survivor", direction="send", start_muted=False)
+        self.start_stream(f"{MOCK_URL}/slow-close", stream="leaving", direction="send")
+        before = len(mock_events())
+        self.assert_capture("/survivor", before)
+        started = time.monotonic()
+        self.command("leaving", "stop")
+        stop_seconds = time.monotonic() - started
+        self.assertGreater(stop_seconds, 0.2, "the peer did not delay the closing handshake")
+        self.assert_capture("/survivor", len(mock_events()))
+        times = [
+            event["received_at"]
+            for event in mock_events()[before:]
+            if event.get("event") == "audio-received" and event["path"] == "/survivor"
+        ]
+        self.assertLess(max(b - a for a, b in zip(times, times[1:])), stop_seconds / 2, "stop stalled another stream")
+        self.stop_stream(stream="survivor")
+
     def test_stopping_a_send_stream_keeps_the_playback_reservation(self):
         self.start_stream(stream="bot")
         self.start_stream(stream="observer", direction="send")
@@ -818,6 +837,26 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 self.start_stream(stream="temporary", direction=direction)
                 self.stop_stream(stream="temporary")
         self.stop_stream(stream="survivor")
+
+    def test_simultaneous_terminal_closes_on_a_bridged_call_close_each_stream_once(self):
+        # A bridged leg is read and written by different threads: only one of them may end streams.
+        assert_ok(self, f"uuid_kill {self.uuid}")
+        self.uuid = assert_ok(self, "originate null/+15555550100 &bridge(null/+15555550101)").split()[1]
+        self.cleanup_events.close()
+        self.cleanup_events = FreeSwitchEventSocket(self.uuid, events="CHANNEL_DESTROY")
+        delay = Path("/tmp/mod-openai-lifecycle-delay-close")
+        closes = Path("/tmp/mod-openai-lifecycle-closes")
+        for name, direction in (("observer", "send"), ("bot", "both")):
+            self.start_stream(f"{MOCK_URL}/close-on-command", stream=name, direction=direction)
+        for marker in (delay, closes):
+            marker.touch()
+            self.addCleanup(marker.unlink, missing_ok=True)
+        for name in ("observer", "bot"):
+            self.command(name, f"send_json {encode_json({'type': 'integration.close'})}")
+        self.assertTrue(wait_until(lambda: self.list_streams() == []))
+        time.sleep(0.5)  # Outlast the probe's delays, after which a second CLOSE of the same bug would show up.
+        closed = closes.read_text(encoding="utf-8").split()
+        self.assertEqual((len(closed), len(set(closed))), (2, 2), "FreeSWITCH closed a stream more than once")
 
     def test_connection_failure_releases_named_receiver_without_closing_observer(self):
         self.start_stream(stream="observer", direction="send")

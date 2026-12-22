@@ -1,6 +1,7 @@
-/* Test-only interposition: stage stop before removal while hangup enters CLOSE under bug_rwlock. */
+/* Test-only interposition: stage stop before removal while a hangup or the media thread enters CLOSE. */
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <switch.h>
 #include <unistd.h>
@@ -48,12 +49,46 @@ switch_status_t switch_core_media_bug_remove_all_function(switch_core_session_t 
     return real_remove(session, function);
 }
 
+static volatile int close_delayed;
+static __thread int delaying_close;
+
+/* Let the delayed CLOSE finish first when another thread prunes too, so FreeSWITCH rescans a stale bug list. */
+uint32_t switch_core_media_bug_prune(switch_core_session_t *session) {
+    typedef uint32_t (*prune_fn)(switch_core_session_t *);
+    prune_fn real_prune = (prune_fn)dlsym(RTLD_NEXT, "switch_core_media_bug_prune");
+    switch_assert(real_prune);
+    if (close_delayed && !delaying_close) {
+        usleep(400000);
+    }
+    return real_prune(session);
+}
+
+/* Record every CLOSE while the test keeps the log file in place. */
+static void log_close(const void *bug) {
+    int fd = open(PROBE_PREFIX "closes", O_WRONLY | O_APPEND);
+    if (fd >= 0) {
+        dprintf(fd, "%p\n", bug);
+        close(fd);
+    }
+}
+
 switch_status_t switch_core_media_bug_close(switch_media_bug_t **bug, switch_bool_t destroy) {
     typedef switch_status_t (*close_fn)(switch_media_bug_t **, switch_bool_t);
     close_fn real_close = (close_fn)dlsym(RTLD_NEXT, "switch_core_media_bug_close");
     switch_assert(real_close);
-    if (access(PROBE_PREFIX "remove-entered", F_OK) == 0) {
+    int delay = unlink(PROBE_PREFIX "delay-close") == 0;
+    if (delay || access(PROBE_PREFIX "remove-entered", F_OK) == 0) {
         marker(PROBE_PREFIX "close-entered");
     }
-    return real_close(bug, destroy);
+    log_close(*bug);
+    if (!delay) {
+        return real_close(bug, destroy);
+    }
+    close_delayed = 1;
+    delaying_close = 1;
+    usleep(300000);
+    switch_status_t status = real_close(bug, destroy);
+    delaying_close = 0;
+    close_delayed = 0;
+    return status;
 }

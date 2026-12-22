@@ -46,7 +46,8 @@ switch_bool_t stream_frame(switch_media_bug_t *bug);
 switch_bool_t write_frame(switch_core_session_t *session, switch_media_bug_t *bug);
 switch_status_t stream_session_cleanup(switch_core_session_t *session, const char *bug_name, const char *text,
                                        stream_error_t *error);
-void stream_session_close(switch_core_session_t *session, void *user_data);
+/* Returns false when an earlier CLOSE already detached this stream. */
+switch_bool_t stream_session_close(switch_core_session_t *session, void *user_data);
 
 #ifdef __cplusplus
 }

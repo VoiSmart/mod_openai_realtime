@@ -9,6 +9,7 @@ import math
 import ssl
 import struct
 import subprocess
+import time
 from http import HTTPStatus
 from pathlib import Path
 
@@ -92,7 +93,7 @@ def tls_server_contexts(directory: Path):
 
 
 class PingRecordingProtocol(WebSocketServerProtocol):
-    """Records each client PING; websockets answers it before the handler could see it."""
+    """Records each client PING, which websockets answers before the handler could see it, and delays /slow-close."""
 
     def __init__(self, *args, recorder, **kwargs):
         super().__init__(*args, **kwargs)
@@ -102,6 +103,8 @@ class PingRecordingProtocol(WebSocketServerProtocol):
         frame = await super().read_frame(max_size)
         if frame.opcode is Opcode.PING:
             await self.recorder.record("ping", path=self.path)
+        elif frame.opcode is Opcode.CLOSE and self.path == "/slow-close":
+            await asyncio.sleep(1)  # Longer than the client waits for the closing handshake.
         return frame
 
 
@@ -238,7 +241,7 @@ class MockRealtimeServer:
                             audio_event["channel_peak_amplitudes"] = [
                                 max((abs(sample) for sample in samples[channel::2]), default=0) for channel in range(2)
                             ]
-                        await self.record("audio-received", **audio_event)
+                        await self.record("audio-received", received_at=time.monotonic(), **audio_event)
                 else:
                     await self.record(
                         "message", path=path, connection_number=connection_number, type=message_type, payload=payload

@@ -383,15 +383,17 @@ class ModuleIntegrationBase(unittest.TestCase):
 
 class ModuleIntegrationTest(ModuleIntegrationBase):
     @contextmanager
-    def hold_stop_before_removal(self, command):
+    def hold_stop_before_removal(self, command, delay_close=False):
         markers = {
             name: Path(f"/tmp/mod-openai-lifecycle-{name}")
-            for name in ("arm", "remove-entered", "close-entered", "continue")
+            for name in ("arm", "delay-close", "remove-entered", "close-entered", "continue")
         }
         for marker in markers.values():
             marker.unlink(missing_ok=True)
             self.addCleanup(marker.unlink, missing_ok=True)
         markers["arm"].touch()
+        if delay_close:
+            markers["delay-close"].touch()
         stop = subprocess.Popen(
             ["fs_cli", "-x", command],
             stdout=subprocess.PIPE,
@@ -1100,6 +1102,14 @@ class ModuleIntegrationTest(ModuleIntegrationBase):
 
     def test_named_stop_overlaps_hangup(self):
         self.assert_stop_overlaps_hangup("transcription")
+
+    def test_stop_waits_for_a_close_started_by_the_media_thread(self):
+        # Without reconnection, the closing handshake makes the media thread remove the bug while stop is running.
+        self.start_stream()
+        with self.hold_stop_before_removal(f"uuid_openai_audio_stream {self.uuid} stop", delay_close=True) as markers:
+            self.assertTrue(wait_until(markers["close-entered"].exists), "the media thread did not enter CLOSE")
+        self.start_stream()
+        self.stop_stream()
 
     def assert_stop_overlaps_hangup(self, stream):
         self.start_stream(stream=stream)

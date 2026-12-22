@@ -52,21 +52,19 @@ static switch_bool_t capture_callback(switch_media_bug_t *bug, void *user_data, 
             return switch_thread_rwlock_rdlock(module_rwlock) == SWITCH_STATUS_SUCCESS;
 
         case SWITCH_ABC_TYPE_CLOSE:
-            stream_session_close(session, user_data);
-            switch_thread_rwlock_unlock(module_rwlock);
+            /* FreeSWITCH can close a bug twice when several are pruned at once: release INIT's lock only once. */
+            if (stream_session_close(session, user_data)) {
+                switch_thread_rwlock_unlock(module_rwlock);
+            }
             return SWITCH_TRUE;
 
         case SWITCH_ABC_TYPE_READ:
-            if (switch_atomic_read(&tech_pvt->close_requested)) {
-                return SWITCH_FALSE;
-            }
             return stream_frame(bug);
         case SWITCH_ABC_TYPE_READ_PING:
+            /* Streams end only here, on the read thread: FreeSWITCH can free a bug twice when the read and
+               write threads prune different bugs at once. Unlike READ, the ping also runs on CNG frames. */
             return switch_atomic_read(&tech_pvt->close_requested) ? SWITCH_FALSE : SWITCH_TRUE;
         case SWITCH_ABC_TYPE_WRITE_REPLACE:
-            if (switch_atomic_read(&tech_pvt->close_requested)) {
-                return SWITCH_FALSE;
-            }
             write_frame(session, bug);
             break;
 
@@ -418,7 +416,7 @@ static switch_status_t start_stream(switch_core_session_t *session, unsigned int
     char wsUri[MAX_WS_URI];
     int sampling = 24000;
     int playback_sampling = 24000;
-    switch_media_bug_flag_t flags = SMBF_ONE_ONLY;
+    switch_media_bug_flag_t flags = SMBF_ONE_ONLY | SMBF_READ_PING;
     unsigned int next_index = 3;
     if (options.send_audio) {
         flags |= SMBF_READ_STREAM;
@@ -442,8 +440,6 @@ static switch_status_t start_stream(switch_core_session_t *session, unsigned int
                                   !strcmp(argv[next_index], "stereo"))) {
             return stream_fail(error, "recv does not accept a mix type; use recv [playback_rate]");
         }
-        /* A read ping keeps terminal cleanup active without buffering captured audio. */
-        flags |= SMBF_READ_PING;
     }
     if (options.receive_audio) {
         /* Insert playback before other bugs capture the channel's write audio, including after restart. */
