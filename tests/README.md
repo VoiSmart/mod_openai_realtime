@@ -63,17 +63,26 @@ ctest --test-dir build/tests --output-on-failure -R '^python$'
 Calls use FreeSWITCH's `null/` endpoint. Assertions inspect APIs, ESL events, backend messages, logs, and PCM16
 recordings to cover JSON/raw transport, playback/resampling, interruptions, pause/mute, stereo capture,
 reconnects, API errors, invalid input, headers, and logging. Lifecycle tests cover overlapping stop/hangup,
-unload refusal with active streams, and unload/reload after stop. A test-only preload probe controls race timing;
-it is not shipped with the module.
+simultaneous terminal closes on a bridged call, unload refusal with active streams, and unload/reload after stop. A
+test-only preload probe controls race timing; it is not shipped with the module.
+
+Named streams and start configs are covered in `integration/test_stream_instances.py`, and `list` in
+`integration/test_stream_list.py`.
+
+`integration/run.sh` starts the mock with `--tls-dir`: it generates a throwaway CA in `/tmp/mod-openai-mock-tls` and
+serves WSS on ports 18443 (certificate for `localhost`), 18444 (certificate for another name), and 18445 (another
+name, client certificate required). The mock also records client pings and the verified client certificate name.
 
 ASan/UBSan cover the module and its compiled IXWebSocket code, not all of FreeSWITCH or SpeexDSP. LeakSanitizer
 is disabled inside FreeSWITCH; TSan is not run. The suite does not certify real OpenAI behavior, SIP/RTP networking,
-runtime WSS certificate verification, stereo playback codecs, mid-call codec changes, or slow-peer backpressure.
+public CA chains or revocation, stereo playback codecs, mid-call codec changes, or slow-peer backpressure.
 
 ## Writing integration tests
 
 - Add `test_*` methods to `ModuleIntegrationTest`, or subclass `ModuleIntegrationBase` in a `test_*.py` file.
   Reuse `start_stream`, `trigger_response` and `stop_stream`; the base class handles cleanup and log checks.
+- `setUp` configures the default stream through channel variables. Named streams ignore those variables, so
+  `start_stream` passes them the equivalent `NAMED_STREAM_CONFIG` unless a test supplies `config` (`None` omits it).
 - Declare expected module errors with `expect_module_errors(...)`. Unexpected errors fail the test.
 - Wait for events or observable state changes. Use sleeps only when elapsed time is part of the behavior measured.
 - Assert the result: received messages, recorded audio or state changes, not just command success.

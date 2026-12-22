@@ -2,15 +2,110 @@
 import argparse
 import asyncio
 import base64
+import contextlib
+import functools
 import json
 import math
+import ssl
 import struct
+import subprocess
+import time
 from http import HTTPStatus
 from pathlib import Path
 
-from websockets.legacy.server import serve
+from websockets.frames import Opcode
+from websockets.legacy.server import WebSocketServerProtocol, serve
 
 MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024  # Keep in sync with openai_audio_streamer_glue.cpp.
+
+# TLS listeners started with --tls-dir. Every server certificate is issued by the generated CA:
+# one names localhost, the others a host the client never connects to.
+TLS_TRUSTED_PORT = 18443
+TLS_WRONG_NAME_PORT = 18444
+TLS_CLIENT_AUTH_PORT = 18445  # Wrong name, and the handshake requires a client certificate.
+TLS_CA_CERT = "ca.pem"
+TLS_CLIENT_CERT = "client.pem"
+TLS_CLIENT_KEY = "client.key"
+TLS_CLIENT_NAME = "mod-openai-integration-client"
+TLS_WRONG_NAME = "wrong-name.invalid"
+TLS_OPENSSL_CONFIG = """[req]
+distinguished_name = dn
+[dn]
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign
+"""
+
+
+def run_openssl(*arguments):
+    subprocess.run(["openssl", *map(str, arguments)], check=True, capture_output=True)
+
+
+def generate_tls_material(directory: Path):
+    """Write a throwaway CA, two server certificates and a client certificate."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    config = directory / "openssl.cnf"
+    config.write_text(TLS_OPENSSL_CONFIG, encoding="utf-8")
+    new_key = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+    ca_cert = directory / TLS_CA_CERT
+    ca_key = directory / "ca.key"
+    run_openssl(
+        "req", "-x509", "-new", *new_key, "-keyout", ca_key, "-out", ca_cert, "-days", "1",
+        "-subj", "/CN=mod-openai integration CA", "-config", config, "-extensions", "ca",
+    )  # fmt: skip
+    leaves = (
+        ("localhost", "localhost", "serverAuth"),
+        ("wrong-name", TLS_WRONG_NAME, "serverAuth"),
+        ("client", TLS_CLIENT_NAME, "clientAuth"),
+    )
+    for serial, (name, common_name, usage) in enumerate(leaves, start=1):
+        key = directory / f"{name}.key"
+        request = directory / f"{name}.csr"
+        extensions = directory / f"{name}.ext"
+        extensions.write_text(
+            f"basicConstraints = CA:FALSE\nextendedKeyUsage = {usage}\nsubjectAltName = DNS:{common_name}\n",
+            encoding="utf-8",
+        )
+        run_openssl(
+            "req", "-new", *new_key, "-keyout", key, "-out", request,
+            "-subj", f"/CN={common_name}", "-config", config,
+        )  # fmt: skip
+        run_openssl(
+            "x509", "-req", "-in", request, "-CA", ca_cert, "-CAkey", ca_key, "-set_serial", serial,
+            "-days", "1", "-out", directory / f"{name}.pem", "-extfile", extensions,
+        )  # fmt: skip
+
+
+def tls_server_contexts(directory: Path):
+    contexts = {}
+    for port, name, client_auth in (
+        (TLS_TRUSTED_PORT, "localhost", False),
+        (TLS_WRONG_NAME_PORT, "wrong-name", False),
+        (TLS_CLIENT_AUTH_PORT, "wrong-name", True),
+    ):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(directory / f"{name}.pem", directory / f"{name}.key")
+        if client_auth:
+            context.verify_mode = ssl.CERT_REQUIRED
+            context.load_verify_locations(directory / TLS_CA_CERT)
+        contexts[port] = context
+    return contexts
+
+
+class PingRecordingProtocol(WebSocketServerProtocol):
+    """Records each client PING, which websockets answers before the handler could see it, and delays /slow-close."""
+
+    def __init__(self, *args, recorder, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.recorder = recorder
+
+    async def read_frame(self, max_size):
+        frame = await super().read_frame(max_size)
+        if frame.opcode is Opcode.PING:
+            await self.recorder.record("ping", path=self.path)
+        elif frame.opcode is Opcode.CLOSE and self.path == "/slow-close":
+            await asyncio.sleep(1)  # Longer than the client waits for the closing handshake.
+        return frame
 
 
 def pcm16_tone(sample_rate, frequency, duration_seconds, amplitude=12000, start_sample=0):
@@ -23,9 +118,10 @@ def pcm16_tone(sample_rate, frequency, duration_seconds, amplitude=12000, start_
 
 
 class MockRealtimeServer:
-    def __init__(self, event_log: Path, ready_file: Path):
+    def __init__(self, event_log: Path, ready_file: Path, tls_dir: Path | None = None):
         self.event_log = event_log
         self.ready_file = ready_file
+        self.tls_dir = tls_dir
         self.reconnect_gate = event_log.with_name("mod-openai-reconnect-gate")
         self._lock = asyncio.Lock()
         self._connection_counts = {}
@@ -49,7 +145,7 @@ class MockRealtimeServer:
                 body,
             )
         if (
-            path in {"/gated-reconnect", "/gated-initial-connect", "/gated-api-errors"}
+            path in {"/gated-reconnect", "/gated-initial-connect", "/gated-api-errors", "/gated-stream-list"}
             and handshake_number > 1
             and not self.reconnect_gate.exists()
         ):
@@ -62,12 +158,19 @@ class MockRealtimeServer:
         headers = websocket.request_headers
         connection_number = self._connection_counts.get(path, 0) + 1
         self._connection_counts[path] = connection_number
+        tls_fields = {}
+        # Empty unless the listener required, and therefore verified, a client certificate.
+        client_certificate = websocket.transport.get_extra_info("peercert")
+        if client_certificate:
+            subject = dict(item for name in client_certificate["subject"] for item in name)
+            tls_fields["client_certificate"] = subject.get("commonName")
         await self.record(
             "connected",
             path=path,
             connection_number=connection_number,
             authorization_headers=headers.get_all("Authorization"),
             integration_headers=headers.get_all("X-Integration-Test"),
+            **tls_fields,
         )
 
         try:
@@ -108,6 +211,7 @@ class MockRealtimeServer:
                         "/close-on-command",
                         "/gated-reconnect",
                         "/gated-api-errors",
+                        "/gated-stream-list",
                         "/rejected-messages",
                         "/reconnect-during-playback",
                         "/terminal-close-during-playback",
@@ -137,9 +241,11 @@ class MockRealtimeServer:
                             audio_event["channel_peak_amplitudes"] = [
                                 max((abs(sample) for sample in samples[channel::2]), default=0) for channel in range(2)
                             ]
-                        await self.record("audio-received", **audio_event)
+                        await self.record("audio-received", received_at=time.monotonic(), **audio_event)
                 else:
-                    await self.record("message", type=message_type, payload=payload)
+                    await self.record(
+                        "message", path=path, connection_number=connection_number, type=message_type, payload=payload
+                    )
 
                 if message_type == "session.update":
                     await websocket.send(json.dumps({"type": "session.updated", "session": payload.get("session", {})}))
@@ -181,7 +287,9 @@ class MockRealtimeServer:
                 elif message_type == "integration.reused_response_id":
                     await self.send_reused_response_id_audio(websocket)
         finally:
-            await self.record("disconnected", path=path)
+            await self.record(
+                "disconnected", path=path, close_code=websocket.close_code, close_reason=websocket.close_reason
+            )
 
     async def send_rejected_messages(self, websocket):
         oversized = "x" * (MAX_WS_MESSAGE_BYTES + 1)
@@ -511,17 +619,27 @@ class MockRealtimeServer:
             byte_count=len(audio),
         )
 
+    def serve(self, host, port, tls_context=None):
+        return serve(
+            self.handle,
+            host,
+            port,
+            create_protocol=functools.partial(PingRecordingProtocol, recorder=self),
+            max_size=16 * 1024 * 1024,
+            process_request=self.process_request,
+            ssl=tls_context,
+        )
+
     async def run(self, host, port):
         self.event_log.unlink(missing_ok=True)
         self.ready_file.unlink(missing_ok=True)
         self.reconnect_gate.unlink(missing_ok=True)
-        async with serve(
-            self.handle,
-            host,
-            port,
-            max_size=16 * 1024 * 1024,
-            process_request=self.process_request,
-        ):
+        async with contextlib.AsyncExitStack() as listeners:
+            await listeners.enter_async_context(self.serve(host, port))
+            if self.tls_dir is not None:
+                generate_tls_material(self.tls_dir)
+                for tls_port, context in tls_server_contexts(self.tls_dir).items():
+                    await listeners.enter_async_context(self.serve(host, tls_port, context))
             self.ready_file.touch()
             await asyncio.Future()
 
@@ -532,9 +650,10 @@ def main():
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--event-log", type=Path, required=True)
     parser.add_argument("--ready-file", type=Path, required=True)
+    parser.add_argument("--tls-dir", type=Path, help="generate certificates here and start the TLS listeners")
     args = parser.parse_args()
 
-    server = MockRealtimeServer(args.event_log, args.ready_file)
+    server = MockRealtimeServer(args.event_log, args.ready_file, args.tls_dir)
     asyncio.run(server.run(args.host, args.port))
 
 
