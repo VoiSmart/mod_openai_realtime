@@ -20,6 +20,10 @@ static inline switch_status_t stream_fail(stream_error_t *error, const char *mes
 }
 
 int validate_ws_uri(const char *url, char *wsUri);
+/* Decodes a start config= payload. On success the caller releases *config with stream_config_free. */
+switch_status_t stream_config_parse(switch_core_session_t *session, const char *encoded, stream_config_t **config,
+                                    stream_error_t *error);
+void stream_config_free(stream_config_t *config);
 /* A null bug_name lists every stream. The caller frees the returned JSON string. */
 switch_status_t stream_session_list(switch_core_session_t *session, const char *bug_name, char **json,
                                     stream_error_t *error);

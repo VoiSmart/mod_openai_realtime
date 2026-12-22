@@ -24,6 +24,7 @@ from audio import (
 from esl import (
     CONNECT_EVENT,
     CONNECTION_ERROR_EVENT,
+    DISCONNECT_EVENT,
     JSON_EVENT,
     PLAY_EVENT,
     SPEECH_START_EVENT,
@@ -34,12 +35,16 @@ from esl import (
 MOCK_URL = "ws://127.0.0.1:18080"
 EVENT_LOG = Path("/tmp/mod-openai-mock-events.jsonl")
 RECONNECT_GATE = EVENT_LOG.with_name("mod-openai-reconnect-gate")
+MOCK_TLS_DIR = Path("/tmp/mod-openai-mock-tls")  # Keep in sync with tests/integration/run.sh.
 PLAYBACK_DRAIN_MARGIN_SECONDS = 0.4
 PLAYBACK_DURATION_TOLERANCE_SECONDS = 0.1
 FREESWITCH_LOG = Path(os.environ.get("FREESWITCH_RUNTIME_LOG", "/tmp/mod-openai-freeswitch.log"))
 ARTIFACT_DIR = Path(os.environ["TEST_ARTIFACT_DIR"]) if os.environ.get("TEST_ARTIFACT_DIR") else None
 MODULE_LOG_SOURCES = ("mod_openai_audio_stream.c:", "openai_audio_streamer_glue.cpp:")
 MEDIA_BUG_NAME = "audio_stream"  # Keep in sync with MY_BUG_NAME in mod_openai_audio_stream.h.
+# Named streams ignore channel connection variables; this mirrors the channel defaults from setUp.
+NAMED_STREAM_CONFIG = {"api_key": "integration-test-key", "no_reconnect": True}
+SUITE_CONFIG = object()
 
 
 def api(command, timeout=10):
@@ -234,8 +239,12 @@ class ModuleIntegrationBase(unittest.TestCase):
         mix_type="mono",
         stream=None,
         direction=None,
+        config=SUITE_CONFIG,
     ):
+        """Start a stream. Named streams get NAMED_STREAM_CONFIG unless config is a dict, or None to omit it."""
         before = len(mock_events())
+        if config is SUITE_CONFIG:
+            config = NAMED_STREAM_CONFIG if stream not in (None, "default") else None
         command = f"{stream_api} {self.uuid} start {url}"
         if direction != "recv":
             command += f" {mix_type} {send_rate}"
@@ -247,6 +256,8 @@ class ModuleIntegrationBase(unittest.TestCase):
             command += f" {direction}"
         if stream is not None:
             command += f" stream={stream}"
+        if config is not None:
+            command += f" config={encode_json(config)}"
         with FreeSwitchEventSocket(self.uuid) as event_socket:
             assert_ok(self, command)
             connected = event_socket.wait_for(
@@ -280,7 +291,12 @@ class ModuleIntegrationBase(unittest.TestCase):
             command += f" stream={stream}"
         if final_payload is not None:
             command += f" {encode_json(final_payload)}"
-        assert_ok(self, command)
+        with FreeSwitchEventSocket(self.uuid) as event_socket:
+            assert_ok(self, command)
+            disconnected = event_socket.wait_for(
+                DISCONNECT_EVENT, predicate=lambda event: event.get("Stream-Name") == (stream or "default")
+            )
+            self.assertIsNotNone(disconnected, "stop did not disconnect the selected stream")
 
         if final_payload is not None:
             delivered = wait_for_event(
@@ -440,8 +456,8 @@ class ModuleIntegrationTest(ModuleIntegrationBase):
         self.expect_module_errors(
             "WebSocket error response received (payload suppressed)",
             "invalid JSON (details suppressed)",
-            "invalid websocket uri (details suppressed)",
-            "start requires a websocket URI and mix type (arguments suppressed)",
+            "invalid websocket uri",
+            "start requires a websocket URI and mix type",
         )
         assert_ok(self, f"uuid_setvar {self.uuid} STREAM_SUPPRESS_LOG true")
 
@@ -1377,7 +1393,7 @@ class ModuleIntegrationTest(ModuleIntegrationBase):
 
         assert_error(self, f"uuid_openai_audio_stream {self.uuid} send_json %%%=", "Invalid Base64 JSON payload")
         assert_error(
-            self, f"uuid_openai_audio_stream {self.uuid} send_json eyJhIjoxfQ=!", "Invalid Base64 JSON payload"
+            self, f"uuid_openai_audio_stream {self.uuid} send_json eyJhIjoxfQ==!", "Invalid Base64 JSON payload"
         )
         invalid_json = base64.b64encode(b'{"type":').decode("ascii")
         assert_error(
@@ -1522,6 +1538,8 @@ class ModuleIntegrationTest(ModuleIntegrationBase):
         self.expect_module_errors("invalid mute target")
         self.start_stream()
         assert_error(self, f"uuid_openai_audio_stream {self.uuid} mute invalid")
+        # A quoted empty dialplan variable selects the default target.
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} unmute ''")
         self.stop_stream()
 
     def test_invalid_start_arguments_are_rejected(self):

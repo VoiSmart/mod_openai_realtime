@@ -4,6 +4,7 @@ set -eu
 mock_log=/tmp/mod-openai-mock-events.jsonl
 mock_ready=/tmp/mod-openai-mock-ready
 mock_server_log=/tmp/mod-openai-mock-server.log
+mock_tls_dir=/tmp/mod-openai-mock-tls
 freeswitch_log=/tmp/mod-openai-freeswitch.log
 freeswitch_runtime_log=/usr/var/log/freeswitch/freeswitch.log
 freeswitch_local_runtime_log=/usr/local/freeswitch/log/freeswitch.log
@@ -130,9 +131,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 rm -f "${mock_log}" "${mock_ready}" "${mock_server_log}" "${freeswitch_log}" "${freeswitch_pid_file}"
+rm -rf "${mock_tls_dir}"
 python3 "${project_dir}/tests/integration/mock_openai_server.py" \
     --event-log "${mock_log}" \
-    --ready-file "${mock_ready}" >"${mock_server_log}" 2>&1 &
+    --ready-file "${mock_ready}" \
+    --tls-dir "${mock_tls_dir}" >"${mock_server_log}" 2>&1 &
 mock_pid=$!
 
 attempt=0

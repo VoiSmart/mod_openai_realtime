@@ -24,20 +24,6 @@ static void free_event_subclasses(void) {
     switch_event_free_subclass(EVENT_OPENAI_SPEECH_STOPPED);
 }
 
-static switch_bool_t suppress_sensitive_logs(switch_core_session_t *session, const char *bug_name) {
-    if (!session) {
-        return SWITCH_FALSE;
-    }
-
-    switch_channel_t *channel = switch_core_session_get_channel(session);
-    private_t *tech_pvt = channel ? switch_channel_get_private(channel, bug_name) : NULL;
-
-    if (tech_pvt) {
-        return tech_pvt->suppress_log;
-    }
-    return channel ? switch_channel_var_true(channel, "STREAM_SUPPRESS_LOG") : SWITCH_FALSE;
-}
-
 /* The responseHandler_t callback signature fixes the order of these string parameters. */
 /* NOLINTNEXTLINE(bugprone-easily-swappable-parameters) */
 static void responseHandler(switch_core_session_t *session, const char *stream_name, const char *eventName,
@@ -92,7 +78,7 @@ static switch_bool_t capture_callback(switch_media_bug_t *bug, void *user_data, 
     return SWITCH_TRUE;
 }
 
-/* Strict parse: shortcuts or a plain decimal number, no suffixes. Returns -1 on invalid input. */
+/* Accepts 8k, 16k, 24k or a plain decimal multiple of 8000 in range. Returns -1 on invalid input. */
 static int parse_sampling_rate(const char *str) {
     char *endptr = NULL;
     long value;
@@ -106,7 +92,8 @@ static int parse_sampling_rate(const char *str) {
     }
 
     value = strtol(str, &endptr, 10);
-    if (endptr == str || *endptr != '\0' || value <= 0 || value > STREAM_MAX_SAMPLING) {
+    if (endptr == str || *endptr != '\0' || value < STREAM_MIN_SAMPLING || value > STREAM_MAX_SAMPLING ||
+        value % 8000 != 0) {
         return -1;
     }
     return (int)value;
@@ -122,20 +109,18 @@ static switch_status_t start_capture(switch_core_session_t *session, switch_medi
     void *pUserData = NULL;
     if (switch_channel_get_private(channel, options->bug_name)) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "mod_openai_audio_stream: bug already attached!\n");
+                          "mod_openai_audio_stream [%s]: bug already attached!\n", options->name);
         return stream_fail(error, "Stream already exists");
     }
 
     private_t *playback_owner = switch_channel_get_private(channel, STREAM_PLAYBACK_OWNER);
     if (options->receive_audio && playback_owner) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "channel already has a stream with playback enabled\n");
-        const char *owner_name = strcmp(playback_owner->bug_name, MY_BUG_NAME) == 0
-                                     ? STREAM_DEFAULT_NAME
-                                     : playback_owner->bug_name + sizeof(MY_BUG_NAME);
+                          "mod_openai_audio_stream [%s]: channel already has a stream with playback enabled\n",
+                          options->name);
         /* The owner and its name remain valid in the session pool while CLOSE releases the slot. */
         switch_snprintf(error->message, sizeof(error->message), "Playback is already enabled by stream '%s'",
-                        owner_name);
+                        stream_name_from_bug(playback_owner->bug_name));
         return SWITCH_STATUS_FALSE;
     }
 
@@ -187,38 +172,31 @@ static switch_status_t start_capture(switch_core_session_t *session, switch_medi
         return stream_fail(error, "Failed to start stream");
     }
 
+    switch_log_printf(
+        SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+        "mod_openai_audio_stream [%s]: started, send=%s send_rate=%d recv=%s playback_rate=%d config=%s\n",
+        options->name, options->send_audio ? "on" : "off", options->send_rate, options->receive_audio ? "on" : "off",
+        options->playback_rate, options->config ? "yes" : "no");
     return SWITCH_STATUS_SUCCESS;
 }
 
 static switch_status_t do_stop(switch_core_session_t *session, const char *bug_name, char *json,
                                stream_error_t *error) {
-    if (json) {
-        if (suppress_sensitive_logs(session, bug_name)) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
-                              "mod_openai_audio_stream: stop w/ final json (payload suppressed)\n");
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
-                              "mod_openai_audio_stream: stop w/ final json %s\n", json);
-        }
-    } else {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "mod_openai_audio_stream: stop\n");
-    }
+    switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "mod_openai_audio_stream [%s]: stop%s\n",
+                      stream_name_from_bug(bug_name), json ? " w/ final json" : "");
     return stream_session_cleanup(session, bug_name, json, error);
 }
 
 static switch_status_t do_pauseresume(switch_core_session_t *session, const char *bug_name, int pause,
                                       stream_error_t *error) {
-    switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "mod_openai_audio_stream: %s\n",
-                      pause ? "pause" : "resume");
+    switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "mod_openai_audio_stream [%s]: %s\n",
+                      stream_name_from_bug(bug_name), pause ? "pause" : "resume");
     return stream_session_pauseresume(session, bug_name, pause, error);
 }
 
-static switch_status_t do_audio_mute(switch_core_session_t *session, const char *bug_name, const char *target, int mute,
+static switch_status_t do_audio_mute(switch_core_session_t *session, const char *bug_name, int mute, const char *target,
                                      stream_error_t *error) {
     switch_status_t status = SWITCH_STATUS_FALSE;
-
-    switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
-                      "mod_openai_audio_stream [%s]: %s %s audio\n", bug_name, mute ? "mute" : "unmute", target);
 
     if (!strcasecmp(target, "user") || !strcasecmp(target, "send")) {
         status = stream_session_set_user_mute(session, bug_name, mute, error);
@@ -240,9 +218,8 @@ static switch_status_t do_audio_mute(switch_core_session_t *session, const char 
                      ? SWITCH_STATUS_SUCCESS
                      : SWITCH_STATUS_FALSE;
     } else {
-        switch_log_printf(
-            SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-            "mod_openai_audio_stream: invalid mute target '%s', expected send|recv|all (user|openai|both)\n", target);
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                          "mod_openai_audio_stream [%s]: invalid mute target\n", stream_name_from_bug(bug_name));
         status = stream_fail(error, "Invalid mute target; expected send (user), recv (openai) or all (both)");
     }
 
@@ -257,7 +234,8 @@ static switch_status_t send_json(switch_core_session_t *session, const char *bug
         status = stream_session_send_json(session, bug_name, json, error);
     } else {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "mod_openai_audio_stream: no bug, failed sending json\n");
+                          "mod_openai_audio_stream [%s]: no bug, failed sending json\n",
+                          stream_name_from_bug(bug_name));
         status = stream_fail(error, "Stream not found");
     }
     return status;
@@ -266,10 +244,12 @@ static switch_status_t send_json(switch_core_session_t *session, const char *bug
 #define STREAM_API_SYNTAX_BODY(api_name)                                                                               \
     "USAGE (stream defaults to 'default', direction defaults to both):\n" api_name                                     \
     " <uuid> start <ws-uri> <mono|mixed|stereo> [send_rate] [playback_rate] [mute_user] [both] "                       \
-    "[stream=<name>]\n" api_name                                                                                       \
-    " <uuid> start <ws-uri> <mono|mixed|stereo> [send_rate] [mute_user] send [stream=<name>]\n" api_name               \
-    " <uuid> start <ws-uri> recv [playback_rate] [stream=<name>]\n"                                                    \
+    "[stream=<name>] [config=<base64json>]\n" api_name                                                                 \
+    " <uuid> start <ws-uri> <mono|mixed|stereo> [send_rate] [mute_user] send [stream=<name>] "                         \
+    "[config=<base64json>]\n" api_name                                                                                 \
+    " <uuid> start <ws-uri> recv [playback_rate] [stream=<name>] [config=<base64json>]\n"                              \
     "  Rates: 8k|16k|24k or a decimal multiple of 8000 up to 48000; default 24k.\n"                                    \
+    "  config=: Base64 JSON connection settings; without it, only default reads connection STREAM_* vars.\n"           \
     "  Names: 1-64 lowercase letters, digits, '_' or '-'. Only one recv/both stream per channel.\n" api_name           \
     " <uuid> stop [base64json] [stream=<name>]\n" api_name " <uuid> <pause|resume> [stream=<name>]\n" api_name         \
     " <uuid> <mute|unmute> [send|recv|all] [stream=<name>]\n"                                                          \
@@ -344,6 +324,23 @@ static switch_bool_t valid_stream_name(const char *name) {
     return SWITCH_TRUE;
 }
 
+static void stream_bug_name(const char *stream_name, char *bug_name, size_t size) {
+    if (strcmp(stream_name, STREAM_DEFAULT_NAME) == 0) {
+        switch_copy_string(bug_name, MY_BUG_NAME, size);
+    } else {
+        switch_snprintf(bug_name, size, MY_BUG_NAME ":%s", stream_name);
+    }
+}
+
+static switch_bool_t stream_exists(switch_core_session_t *session, const char *name) {
+    char bug_name[MAX_BUG_NAME];
+    if (!valid_stream_name(name)) {
+        return SWITCH_FALSE;
+    }
+    stream_bug_name(name, bug_name, sizeof(bug_name));
+    return switch_channel_get_private(switch_core_session_get_channel(session), bug_name) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
 static void remove_argument(char *argv[], unsigned int *argc, unsigned int index) {
     for (unsigned int i = index + 1; i < *argc; ++i) {
         argv[i - 1] = argv[i];
@@ -351,9 +348,49 @@ static void remove_argument(char *argv[], unsigned int *argc, unsigned int index
     argv[--*argc] = NULL;
 }
 
+/* Base64 has '=' only at its end and a WebSocket URI has other characters before it. */
+static switch_bool_t looks_like_option(const char *argument) {
+    size_t length = strspn(argument, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_");
+    return length && argument[length] == '=' && argument[length + 1] && argument[length + 1] != '=' ? SWITCH_TRUE
+                                                                                                    : SWITCH_FALSE;
+}
+
+typedef struct {
+    const char *stream_name;
+    const char *config;
+} stream_options_t;
+
+/* Remove stream= and config= from the arguments after the command. Absent options stay NULL. */
+static switch_status_t take_options(char *argv[], unsigned int *argc, stream_options_t *options,
+                                    stream_error_t *error) {
+    for (unsigned int i = 2; i < *argc;) {
+        if (strncmp(argv[i], "config=", 7) == 0) {
+            if (options->config) {
+                return stream_fail(error, "Specify only one start config");
+            }
+            options->config = argv[i] + 7;
+        } else if (strncmp(argv[i], "stream=", 7) == 0) {
+            if (options->stream_name) {
+                return stream_fail(error, "Specify only one stream selector");
+            }
+            if (!valid_stream_name(argv[i] + 7)) {
+                return stream_fail(error, "Invalid stream name; expected 1-64 lowercase letters, digits, '_' or '-'");
+            }
+            options->stream_name = argv[i] + 7;
+        } else if (looks_like_option(argv[i])) {
+            /* Without this, a mistyped selector would be taken as a payload for the default stream. */
+            return stream_fail(error, "Unknown option; expected stream= or config=");
+        } else {
+            ++i;
+            continue;
+        }
+        remove_argument(argv, argc, i);
+    }
+    return SWITCH_STATUS_SUCCESS;
+}
+
 static switch_status_t start_stream(switch_core_session_t *session, unsigned int argc, char *argv[],
                                     stream_start_options_t options, stream_error_t *error) {
-    switch_bool_t suppress_log = suppress_sensitive_logs(session, options.bug_name);
     options.send_audio = SWITCH_TRUE;
     options.receive_audio = SWITCH_TRUE;
     options.channels = 1;
@@ -372,8 +409,8 @@ static switch_status_t start_stream(switch_core_session_t *session, unsigned int
         remove_argument(argv, &argc, i);
     }
     if (argc < (options.send_audio ? 4U : 3U)) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "start requires a websocket URI%s%s\n",
-                          options.send_audio ? " and mix type" : "", suppress_log ? " (arguments suppressed)" : "");
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "start requires a websocket URI%s\n",
+                          options.send_audio ? " and mix type" : "");
         return stream_fail(error, options.send_audio
                                       ? "Start requires a WebSocket URI and mix type (mono, mixed or stereo)"
                                       : "Start requires a WebSocket URI");
@@ -381,8 +418,6 @@ static switch_status_t start_stream(switch_core_session_t *session, unsigned int
     char wsUri[MAX_WS_URI];
     int sampling = 24000;
     int playback_sampling = 24000;
-    const char *sampling_str = NULL;
-    const char *playback_sampling_str = NULL;
     switch_media_bug_flag_t flags = SMBF_ONE_ONLY;
     unsigned int next_index = 3;
     if (options.send_audio) {
@@ -395,13 +430,12 @@ static switch_status_t start_stream(switch_core_session_t *session, unsigned int
             options.channels = 2;
         } else if (strcmp(argv[next_index], "mono") != 0) {
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "invalid mix type: %s, must be mono, mixed, or stereo\n", argv[next_index]);
+                              "invalid mix type, must be mono, mixed, or stereo\n");
             return stream_fail(error, "Invalid mix type; expected mono, mixed or stereo");
         }
         ++next_index;
         if (next_index < argc && strcasecmp(argv[next_index], "mute_user") != 0) {
-            sampling_str = argv[next_index++];
-            sampling = parse_sampling_rate(sampling_str);
+            sampling = parse_sampling_rate(argv[next_index++]);
         }
     } else {
         if (next_index < argc && (!strcmp(argv[next_index], "mono") || !strcmp(argv[next_index], "mixed") ||
@@ -415,8 +449,7 @@ static switch_status_t start_stream(switch_core_session_t *session, unsigned int
         /* Insert playback before other bugs capture the channel's write audio, including after restart. */
         flags |= SMBF_WRITE_REPLACE | SMBF_FIRST;
         if (next_index < argc && strcasecmp(argv[next_index], "mute_user") != 0) {
-            playback_sampling_str = argv[next_index++];
-            playback_sampling = parse_sampling_rate(playback_sampling_str);
+            playback_sampling = parse_sampling_rate(argv[next_index++]);
         }
     }
     if (options.send_audio && next_index < argc && !strcasecmp(argv[next_index], "mute_user")) {
@@ -424,49 +457,26 @@ static switch_status_t start_stream(switch_core_session_t *session, unsigned int
         ++next_index;
     }
     if (next_index < argc) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "unexpected argument: %s\n",
-                          argv[next_index]);
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "unexpected argument\n");
         return stream_fail(error, "Unexpected start argument; check rates, direction and mute_user");
     }
 
-    if (!validate_ws_uri(argv[2], &wsUri[0])) {
-        if (suppress_log) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "invalid websocket uri (details suppressed)\n");
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "invalid websocket uri: %s\n",
-                              argv[2]);
-        }
+    if (!validate_ws_uri(argv[2], wsUri)) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "invalid websocket uri\n");
         return stream_fail(error, "Invalid WebSocket URI; expected ws:// or wss:// with a valid host and port");
-    } else if (sampling < STREAM_MIN_SAMPLING || sampling > STREAM_MAX_SAMPLING || sampling % 8000 != 0) {
-        if (sampling_str) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "invalid send sample rate: %s (must be a multiple of 8000 between %d and "
-                              "%d)\n",
-                              sampling_str, STREAM_MIN_SAMPLING, STREAM_MAX_SAMPLING);
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "invalid send sample rate: %d\n",
-                              sampling);
-        }
-        return stream_fail(error, "Invalid send sample rate; expected a multiple of 8000 from 8000 to 48000");
-    } else if (playback_sampling < STREAM_MIN_SAMPLING || playback_sampling > STREAM_MAX_SAMPLING ||
-               playback_sampling % 8000 != 0) {
-        if (playback_sampling_str) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "invalid playback sample rate: %s (must be a multiple of 8000 between %d "
-                              "and %d)\n",
-                              playback_sampling_str, STREAM_MIN_SAMPLING, STREAM_MAX_SAMPLING);
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "invalid playback sample rate: %d\n", playback_sampling);
-        }
-        return stream_fail(error, "Invalid playback sample rate; expected a multiple of 8000 from 8000 to 48000");
-    } else {
-        options.ws_uri = wsUri;
-        options.send_rate = sampling;
-        options.playback_rate = playback_sampling;
-        return start_capture(session, flags, &options, error);
     }
+    if (sampling < 0) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "invalid send sample rate\n");
+        return stream_fail(error, "Invalid send sample rate; expected a multiple of 8000 from 8000 to 48000");
+    }
+    if (playback_sampling < 0) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "invalid playback sample rate\n");
+        return stream_fail(error, "Invalid playback sample rate; expected a multiple of 8000 from 8000 to 48000");
+    }
+    options.ws_uri = wsUri;
+    options.send_rate = sampling;
+    options.playback_rate = playback_sampling;
+    return start_capture(session, flags, &options, error);
 }
 
 static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch_core_session_t *session,
@@ -504,30 +514,21 @@ static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch
         goto respond;
     }
 
-    switch_bool_t has_selector = SWITCH_FALSE;
-    for (unsigned int i = 2; i < argc;) {
-        if (strncmp(argv[i], "stream=", 7) != 0) {
-            ++i;
-            continue;
-        }
-        stream_name = argv[i] + 7;
-        if (has_selector || !valid_stream_name(stream_name)) {
-            stream_fail(&error, has_selector
-                                    ? "Specify only one stream selector"
-                                    : "Invalid stream name; expected 1-64 lowercase letters, digits, '_' or '-'");
-            goto respond;
-        }
-        has_selector = SWITCH_TRUE;
-        remove_argument(argv, &argc, i);
+    stream_options_t selected = {0};
+    if (take_options(argv, &argc, &selected, &error) != SWITCH_STATUS_SUCCESS) {
+        goto respond;
     }
-    if (strcmp(stream_name, STREAM_DEFAULT_NAME) == 0) {
-        switch_copy_string(bug_name, MY_BUG_NAME, sizeof(bug_name));
-    } else {
-        switch_snprintf(bug_name, sizeof(bug_name), MY_BUG_NAME ":%s", stream_name);
+    if (selected.stream_name) {
+        stream_name = selected.stream_name;
     }
+    stream_bug_name(stream_name, bug_name, sizeof(bug_name));
 
     stream_command_t command = stream_command_from_string(argv[1]);
-    stream_selected = command != STREAM_CMD_LIST || has_selector;
+    stream_selected = command != STREAM_CMD_LIST || selected.stream_name;
+    if (selected.config && command != STREAM_CMD_START) {
+        stream_fail(&error, "Only start accepts config=");
+        goto respond;
+    }
 
     switch_core_session_t *lsession = switch_core_session_locate(argv[0]);
     if (lsession) {
@@ -539,12 +540,11 @@ static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch
             goto release_session;
         }
 
-        switch_bool_t suppress_log = suppress_sensitive_logs(lsession, bug_name);
+        /* Arguments may hold credentials or payloads, even mistyped ones: log only the command. */
         if (command != STREAM_CMD_SEND_JSON) {
-            const char *logged_command = suppress_log ? argv[1] : cmd;
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(lsession), SWITCH_LOG_DEBUG,
-                              "mod_openai_audio_stream %s [%s] cmd: %s%s\n", api_config->api_name, stream_name,
-                              logged_command ? logged_command : "", suppress_log ? " (arguments suppressed)" : "");
+                              "mod_openai_audio_stream %s [%s] cmd: %s\n", api_config->api_name, stream_name,
+                              command == STREAM_CMD_UNKNOWN ? "unknown command" : argv[1]);
         }
 
         switch (command) {
@@ -553,13 +553,17 @@ static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch
                     stream_fail(&error, "List accepts only an optional stream selector");
                     goto release_session;
                 }
-                status = stream_session_list(lsession, has_selector ? bug_name : NULL, &result_json, &error);
+                status = stream_session_list(lsession, selected.stream_name ? bug_name : NULL, &result_json, &error);
                 break;
             case STREAM_CMD_STOP:
                 if (argc > 3) {
                     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(lsession), SWITCH_LOG_ERROR,
                                       "stop accepts at most one final json argument\n");
                     stream_fail(&error, "Stop accepts at most one Base64 JSON payload");
+                    goto release_session;
+                }
+                if (argc > 2 && stream_exists(lsession, argv[2])) {
+                    stream_fail(&error, "Stop selects a stream with stream=<name>");
                     goto release_session;
                 }
                 status = do_stop(lsession, bug_name, argc > 2 ? argv[2] : NULL, &error);
@@ -584,11 +588,18 @@ static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch
                 status = send_json(lsession, bug_name, argv[2], &error);
                 break;
             case STREAM_CMD_START: {
+                stream_config_t *config = NULL;
+                if (selected.config &&
+                    stream_config_parse(lsession, selected.config, &config, &error) != SWITCH_STATUS_SUCCESS) {
+                    break;
+                }
                 stream_start_options_t options = {0};
                 options.name = stream_name;
                 options.bug_name = bug_name;
+                options.config = config;
                 options.raw_audio = api_config->force_raw_audio_mode;
                 status = start_stream(lsession, argc, argv, options, &error);
+                stream_config_free(config);
                 break;
             }
             case STREAM_CMD_MUTE:
@@ -600,14 +611,14 @@ static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch
                                 "Mute and unmute accept at most one target: send (user), recv (openai) or all (both)");
                     goto release_session;
                 }
-                const char *target = (argc > 2) ? argv[2] : "user";
-                status = do_audio_mute(lsession, bug_name, target, command == STREAM_CMD_MUTE ? 1 : 0, &error);
+                const char *target = (argc > 2 && !zstr(argv[2])) ? argv[2] : "user";
+                status = do_audio_mute(lsession, bug_name, command == STREAM_CMD_MUTE ? 1 : 0, target, &error);
                 break;
             }
             case STREAM_CMD_UNKNOWN:
             default:
                 switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(lsession), SWITCH_LOG_ERROR,
-                                  "unsupported mod_openai_audio_stream cmd: %s\n", argv[1]);
+                                  "unsupported mod_openai_audio_stream cmd\n");
                 stream_fail(&error,
                             "Unknown command; expected start, stop, pause, resume, mute, unmute, send_json or list");
                 break;
@@ -617,8 +628,7 @@ static switch_status_t stream_api_execute(switch_stream_handle_t *stream, switch
         stream_session_lifecycle_unlock(lifecycle_guard);
         switch_core_session_rwunlock(lsession);
     } else {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error locating session %s\n",
-                          argv[0]);
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error locating session\n");
         stream_fail(&error, "Channel not found");
     }
 

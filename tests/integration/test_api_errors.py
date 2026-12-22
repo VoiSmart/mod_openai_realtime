@@ -89,7 +89,7 @@ class ApiErrorsTest(ModuleIntegrationBase):
                 with self.subTest(api=stream_api, action=action):
                     self.expect_module_errors(log_fragment)
                     assert_error(self, f"{stream_api} {self.uuid} {action}", message)
-        self.expect_module_errors("Error locating session 00000000-0000-0000-0000-000000000000")
+        self.expect_module_errors("Error locating session")
         assert_error(self, "uuid_openai_audio_stream 00000000-0000-0000-0000-000000000000 stop", "Channel not found")
 
     def test_duplicate_and_missing_stream_errors(self):

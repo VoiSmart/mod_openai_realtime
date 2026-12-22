@@ -1,5 +1,6 @@
 """Named streams share a channel, but must not share audio, controls or teardown."""
 
+import base64
 import json
 import time
 from pathlib import Path
@@ -15,8 +16,19 @@ from esl import (
     SPEECH_STOP_EVENT,
     FreeSwitchEventSocket,
 )
+from mock_openai_server import (
+    TLS_CA_CERT,
+    TLS_CLIENT_AUTH_PORT,
+    TLS_CLIENT_CERT,
+    TLS_CLIENT_KEY,
+    TLS_CLIENT_NAME,
+    TLS_TRUSTED_PORT,
+    TLS_WRONG_NAME_PORT,
+)
 from test_module import (
+    MOCK_TLS_DIR,
     MOCK_URL,
+    NAMED_STREAM_CONFIG,
     PLAYBACK_DURATION_TOLERANCE_SECONDS,
     ModuleIntegrationBase,
     api,
@@ -185,7 +197,7 @@ class StreamInstancesTest(ModuleIntegrationBase):
         self.start_read_tone()
         for action in ("mute all", "unmute all", "pause", "resume"):
             self.command("speaker", action)
-        self.expect_module_errors("stream has no send audio capability")
+        self.expect_module_errors("stream speaker has no send audio capability")
         self.command("speaker", "unmute user", expected_error="Send audio is disabled for this stream")
         time.sleep(0.3)
         self.stop_stream(stream="speaker", final_payload={"type": "integration.final"})
@@ -207,7 +219,9 @@ class StreamInstancesTest(ModuleIntegrationBase):
             for target, inverse in (("recv", "openai"), ("openai", "recv")):
                 assert_ok(self, f"{stream_api} {self.uuid} mute {target} stream=speaker")
                 assert_ok(self, f"{stream_api} {self.uuid} unmute {inverse} stream=speaker")
-            self.expect_module_errors("stream has no receive audio capability", "stream has no send audio capability")
+            self.expect_module_errors(
+                "stream observer has no receive audio capability", "stream speaker has no send audio capability"
+            )
             assert_error(
                 self,
                 f"{stream_api} {self.uuid} mute recv stream=observer",
@@ -257,7 +271,7 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 stream_api=stream_api,
             )
             self.start_recording("send-only")
-            self.expect_module_errors("stream has no receive audio capability")
+            self.expect_module_errors("stream observer has no receive audio capability")
             self.command("observer", "unmute openai", expected_error="Receive audio is disabled for this stream")
             sent = self.trigger_response(response_event, stream="observer", stream_api=stream_api)
             duration = (
@@ -270,7 +284,7 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 0,
                 "send-only stream played backend audio",
             )
-            self.assertEqual(list(Path("/tmp").glob(f"{self.uuid}_*.tmp.wav")), [])
+            self.assertEqual(list(Path(api("global_getvar temp_dir")).glob(f"{self.uuid}_*.tmp.wav")), [])
             audio_event = socket.wait_for(
                 JSON_EVENT,
                 timeout=0.1,
@@ -342,9 +356,9 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 expected_error="Specify only one audio direction: send, recv or both",
             )
         for action, fragment in (
-            ("pause", "stream_session_pauseresume failed: no media bug found"),
+            ("pause", "stream_session_pauseresume failed: no media bug found for stream missing"),
             ("stop", "stream_session_cleanup failed: no media bug found"),
-            ("send_json e30=", "no bug, failed sending json"),
+            ("send_json e30=", "[missing]: no bug, failed sending json"),
         ):
             self.expect_module_errors(fragment)
             self.command("missing", action, expected_error="Stream not found")
@@ -375,18 +389,45 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 self.command("observer", "resume")
         self.stop_stream(stream="observer")
 
-    def test_send_json_and_channel_setting_snapshots_are_per_stream(self):
-        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_NO_RECONNECT false")
-        self.start_stream(f"{MOCK_URL}/close-on-command", stream="first", direction="send")
-        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_NO_RECONNECT true")
-        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_OPENAI_API_KEY second-key")
-        assert_ok(
-            self,
-            f'uuid_setvar {self.uuid} STREAM_EXTRA_HEADERS {{"X-Integration-Test":"second"}}',
+    def test_start_config_isolates_stream_connections(self):
+        # Channel settings that a per-key merge would leak into configured streams.
+        assert_ok(self, f'uuid_setvar {self.uuid} STREAM_EXTRA_HEADERS {{"X-Integration-Test":"channel"}}')
+        first_config = {"api_key": "first-key"}
+        second_config = {"headers": {"authorization": "Bearer second-token", "X-Integration-Test": "second"}}
+        connections = {
+            "default": self.start_stream(f"{MOCK_URL}/default-settings"),
+            "first": self.start_stream(
+                f"{MOCK_URL}/close-on-command", stream="first", direction="send", config=first_config
+            ),
+            "second": self.start_stream(f"{MOCK_URL}/second", stream="second", direction="send", config=second_config),
+            "explicit": self.start_stream(f"{MOCK_URL}/explicit", stream="explicit", direction="send", config={}),
+            "unconfigured": self.start_stream(
+                f"{MOCK_URL}/unconfigured", stream="unconfigured", direction="send", config=None
+            ),
+        }
+        self.assertEqual(
+            {name: (item["authorization_headers"], item["integration_headers"]) for name, item in connections.items()},
+            {
+                "default": (["Bearer integration-test-key"], ["channel"]),
+                "first": (["Bearer first-key"], []),
+                "second": (["Bearer second-token"], ["second"]),
+                "explicit": ([], []),
+                "unconfigured": ([], []),
+            },
         )
-        second = self.start_stream(f"{MOCK_URL}/second", stream="second", direction="send")
-        self.assertEqual(second["authorization_headers"], ["Bearer second-key"])
-        self.assertEqual(second["integration_headers"], ["second"])
+        warnings = [line for line in self.module_log_lines() if "has no config=" in line]
+        self.assertEqual(len(warnings), 1, warnings)
+        for fragment in (
+            "Stream unconfigured has no config=",
+            "STREAM_OPENAI_API_KEY",
+            "STREAM_EXTRA_HEADERS",
+            "STREAM_NO_RECONNECT",
+        ):
+            self.assertIn(fragment, warnings[0])
+        # Privacy variables still apply to named streams, so the warning must not call them ignored.
+        self.assertNotIn("STREAM_DISABLE_AUDIOFILES", warnings[0])
+        self.assertNotIn("integration-test-key", warnings[0])
+
         before = len(mock_events())
         for name in ("first", "second"):
             payload = {"type": "session.update", "session": {"instructions": name}}
@@ -399,40 +440,357 @@ class StreamInstancesTest(ModuleIntegrationBase):
             [(event["path"], event["payload"]["session"]["instructions"]) for event in messages],
             [("/close-on-command", "first"), ("/second", "second")],
         )
+
+        # first omits no_reconnect: the channel's STREAM_NO_RECONNECT=true must not stop it reconnecting.
         before = len(mock_events())
         self.command("first", f"send_json {encode_json({'type': 'integration.close'})}")
         reconnected = wait_for_event(
             lambda event: event.get("event") == "connected" and event.get("path") == "/close-on-command",
             before,
         )
-        self.assertIsNotNone(reconnected, "the second stream's no-reconnect setting affected the first")
-        self.assertEqual(reconnected["authorization_headers"], ["Bearer integration-test-key"])
-        self.assertEqual(reconnected["integration_headers"], [])
-        self.stop_stream(stream="first")
-        self.stop_stream(stream="second")
-
-    def test_log_suppression_uses_the_selected_stream_snapshot(self):
-        secret = "named-suppression-marker"
-        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_SUPPRESS_LOG true")
-        self.start_stream(f"{MOCK_URL}/suppress-log-named", stream="private", direction="send")
-        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_SUPPRESS_LOG false")
-        self.start_stream(stream="public", direction="send")
-        self.expect_module_errors("WebSocket error response received (payload suppressed)")
-        with FreeSwitchEventSocket(self.uuid) as socket:
-            self.trigger_response(
-                "error-response-sent",
-                {"type": "response.create", "metadata": {"marker": secret}},
-                stream="private",
-            )
-            event = socket.wait_for(JSON_EVENT, predicate=lambda item: secret in item.get("_body", ""))
-            self.assertIsNotNone(event)
-            self.assertEqual(event["Stream-Name"], "private")
-        self.stop_stream(
-            stream="private",
-            final_payload={"type": "integration.final", "marker": secret},
+        self.assertIsNotNone(reconnected, "a channel variable overrode the stream's start config")
+        self.assertEqual(
+            (reconnected["authorization_headers"], reconnected["integration_headers"]), (["Bearer first-key"], [])
         )
-        self.assertNotIn(secret, "\n".join(self.module_log_lines()))
-        self.stop_stream(stream="public")
+
+        # A config replaces the channel variables for the default stream too.
+        self.stop_stream()
+        restarted = self.start_stream(f"{MOCK_URL}/default-config", config={"no_reconnect": True})
+        self.assertEqual((restarted["authorization_headers"], restarted["integration_headers"]), ([], []))
+
+        logs = "\n".join(self.module_log_lines())
+        for secret in ("first-key", "second-token", encode_json(first_config), encode_json(second_config)):
+            self.assertNotIn(secret, logs)
+        self.stop_stream()
+        for name in ("first", "second", "explicit", "unconfigured"):
+            self.stop_stream(stream=name)
+
+    def test_start_config_sets_capture_buffer_without_channel_fallback(self):
+        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_BUFFER_SIZE 1000")
+        before = len(mock_events())
+        self.start_stream(
+            f"{MOCK_URL}/buffered",
+            stream="buffered",
+            direction="send",
+            start_muted=False,
+            config={**NAMED_STREAM_CONFIG, "buffer_ms": 100},
+        )
+        audio = wait_for_event(
+            lambda event: event.get("event") == "audio-received" and event.get("path") == "/buffered", before
+        )
+        self.assertIsNotNone(audio, "configured stream sent no caller audio")
+        self.assertEqual(audio["size"], 24000 * 100 // 1000 * PCM16_BYTES_PER_SAMPLE)
+        self.stop_stream(stream="buffered")
+
+    def test_start_config_ignores_deprecated_raw_audio_variable(self):
+        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_RAW_AUDIO true")
+        before = len(mock_events())
+        self.start_stream(f"{MOCK_URL}/json-framing", start_muted=False, config={"no_reconnect": True})
+        self.assertIsNotNone(
+            wait_for_event(
+                lambda event: event.get("event") == "audio-received" and event.get("path") == "/json-framing", before
+            ),
+            "a config= stream did not use JSON audio framing",
+        )
+        self.assertFalse(
+            [event for event in mock_events()[before:] if event.get("event") == "binary"],
+            "the deprecated channel variable selected raw audio framing",
+        )
+        self.assertTrue(
+            any(
+                "STREAM_RAW_AUDIO is ignored for a stream started with config=" in line
+                for line in self.module_log_lines()
+            )
+        )
+        self.stop_stream()
+
+    def test_start_config_tls_settings_replace_channel_variables(self):
+        ca_file, cert_file, key_file = (
+            str(MOCK_TLS_DIR / name) for name in (TLS_CA_CERT, TLS_CLIENT_CERT, TLS_CLIENT_KEY)
+        )
+        # Together these pass every listener below, so a named stream that inherited them would never fail.
+        for variable, value in (
+            ("STREAM_TLS_CA_FILE", ca_file),
+            ("STREAM_TLS_CERT_FILE", cert_file),
+            ("STREAM_TLS_KEY_FILE", key_file),
+            ("STREAM_TLS_DISABLE_HOSTNAME_VALIDATION", "true"),
+        ):
+            assert_ok(self, f"uuid_setvar {self.uuid} {variable} {value}")
+        trusted, wrong_name, client_auth = (
+            f"wss://localhost:{port}" for port in (TLS_TRUSTED_PORT, TLS_WRONG_NAME_PORT, TLS_CLIENT_AUTH_PORT)
+        )
+        # Without config=, the default stream needs all four variables to pass the client-auth listener.
+        connected = {"default": self.start_stream(f"{client_auth}/tls-default")}
+
+        trusted_ca = {"ca_file": ca_file}
+        skip_hostname = {**trusted_ca, "disable_hostname_validation": True}
+        for name, url, tls in (
+            ("trusted", trusted, trusted_ca),
+            ("skip-hostname", wrong_name, skip_hostname),
+            ("client-certificate", client_auth, {**skip_hostname, "cert_file": cert_file, "key_file": key_file}),
+        ):
+            connected[name] = self.start_stream(
+                f"{url}/tls-{name}", stream=name, direction="send", config={**NAMED_STREAM_CONFIG, "tls": tls}
+            )
+        self.assertEqual(
+            {name: event.get("client_certificate") for name, event in connected.items()},
+            {"default": TLS_CLIENT_NAME, "trusted": None, "skip-hostname": None, "client-certificate": TLS_CLIENT_NAME},
+        )
+
+        # Each rejected config lacks exactly one setting that its accepted counterpart above has.
+        before = len(mock_events())
+        rejected = (
+            ("untrusted", trusted, None),
+            ("hostname-checked", wrong_name, trusted_ca),
+            ("no-client-certificate", client_auth, skip_hostname),
+        )
+        with FreeSwitchEventSocket(self.uuid) as socket:
+            for name, url, tls in rejected:
+                self.expect_module_errors("WebSocket connection error")
+                config = NAMED_STREAM_CONFIG if tls is None else {**NAMED_STREAM_CONFIG, "tls": tls}
+                self.command(name, f"start {url}/tls-{name} mono 24k mute_user send config={encode_json(config)}")
+                self.wait_for_stream_event(socket, CONNECTION_ERROR_EVENT, name)
+        rejected_paths = {f"/tls-{name}" for name, _, _ in rejected}
+        self.assertEqual(
+            [
+                event["path"]
+                for event in mock_events()[before:]
+                if event.get("event") == "connected" and event["path"] in rejected_paths
+            ],
+            [],
+            "a TLS handshake succeeded without the setting it needs",
+        )
+        self.assertTrue(
+            wait_until(lambda: sorted(item["name"] for item in self.list_streams()) == sorted(connected)),
+            "a rejected TLS stream was not cleaned up",
+        )
+        self.stop_stream()
+        for name in ("trusted", "skip-hostname", "client-certificate"):
+            self.stop_stream(stream=name)
+
+    def test_start_config_heart_beat_replaces_channel_variable(self):
+        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_HEART_BEAT 1")
+        before = len(mock_events())
+
+        def events(kind, path):
+            return [event for event in mock_events()[before:] if event.get("event") == kind and event["path"] == path]
+
+        # IXWebSocket pings as soon as it connects, then every interval: had this stream inherited the
+        # channel interval, its pings would precede those observed below.
+        self.start_stream(f"{MOCK_URL}/heartbeat-none", stream="quiet", direction="send")
+        self.start_stream(f"{MOCK_URL}/heartbeat-channel")
+        self.start_stream(
+            f"{MOCK_URL}/heartbeat-config",
+            stream="pinging",
+            direction="send",
+            config={**NAMED_STREAM_CONFIG, "heart_beat": 1},
+        )
+        for path in ("/heartbeat-channel", "/heartbeat-config"):
+            self.assertTrue(
+                wait_until(lambda path=path: len(events("ping", path)) >= 2),
+                f"{path} did not send two pings; disconnects: {events('disconnected', path)}",
+            )
+        self.assertEqual(events("ping", "/heartbeat-none"), [], "a named stream inherited STREAM_HEART_BEAT")
+        disconnects = [event for event in mock_events()[before:] if event.get("event") == "disconnected"]
+        self.assertEqual(disconnects, [], "a heartbeat closed its connection")
+        self.stop_stream()
+        self.stop_stream(stream="pinging")
+        self.stop_stream(stream="quiet")
+
+    def test_start_config_disable_audiofiles_combines_with_channel(self):
+        temp_dir = Path(api("global_getvar temp_dir"))
+
+        def debug_files():
+            return list(temp_dir.glob(f"{self.uuid}_*.tmp.wav"))
+
+        for channel_disables, config_disables, files_expected in (
+            ("false", True, False),
+            ("false", None, True),
+            ("true", False, False),
+        ):
+            with (
+                self.subTest(channel=channel_disables, config=config_disables),
+                FreeSwitchEventSocket(self.uuid) as socket,
+            ):
+                assert_ok(self, f"uuid_setvar {self.uuid} STREAM_DISABLE_AUDIOFILES {channel_disables}")
+                config = dict(NAMED_STREAM_CONFIG)
+                if config_disables is not None:
+                    config["disable_audiofiles"] = config_disables
+                self.start_stream(f"{MOCK_URL}/debug-audio", stream="speaker", direction="recv", config=config)
+                self.trigger_response("debug-audio-response-sent", stream="speaker")
+                # Playback starts only after the delta handler has written any debug file.
+                self.wait_for_stream_event(socket, SPEECH_START_EVENT, "speaker")
+                files = debug_files()
+                # Stop before asserting, so a failed case cannot leave the stream attached for the next one.
+                self.stop_stream(stream="speaker")
+                self.assertTrue(wait_until(lambda: not debug_files()), "debug WAV survived stream teardown")
+                self.assertEqual(bool(files), files_expected, files)
+
+    def test_start_config_errors_name_keys_without_values(self):
+        marker = "config-secret-marker"
+
+        def raw(text):
+            return base64.b64encode(text.encode()).decode()
+
+        heart_beat_error = "heart_beat must be an integer from 1 to 3600"
+        buffer_error = "buffer_ms must be a multiple of 20 from 20 to 1000"
+        header_error = "headers must map non-empty names to string values"
+        escape_error = "\\u0000 and malformed \\u escapes are not allowed"
+        encoded_cases = (
+            ("not-base64!", "not valid Base64-encoded JSON", "start config failed: base64 decode error"),
+            (raw(f'{{"api_key":"{marker}"'), "not valid Base64-encoded JSON", "invalid JSON (details suppressed)"),
+        )
+        json_cases = (
+            ('{"suppress_log":true,"suppress_log":false}', "suppress_log is duplicated"),
+            ('{"tls":{"ca_file":"SYSTEM","ca_file":"NONE"}}', "ca_file is duplicated"),
+            (f'{{"api_key\\u0000junk":"{marker}"}}', escape_error),
+            ('{"tls":{"ca_file":"NONE\\u0000.pem"}}', escape_error),
+            ('{"tls":{"ca_file":"NONE\\uZZZZ.pem"}}', escape_error),
+            (f'{{"api_key":"{marker}\\u00g1"}}', escape_error),
+        )
+        config_cases = (
+            ([marker], "expected a JSON object"),
+            ({marker: True}, "unknown key; expected api_key, headers, tls"),
+            ({"api_key": ""}, "api_key must be a non-empty string"),
+            ({"api_key": f"{marker}\r\nX-Injected: yes"}, "api_key must not contain CR or LF"),
+            (
+                {"api_key": marker, "headers": {"authorization": f"Bearer {marker}"}},
+                "use either api_key or an Authorization header",
+            ),
+            ({"headers": {"X-Test": marker, "x-test": marker}}, "duplicate header name"),
+            ({"headers": {"": marker}}, header_error),
+            ({"headers": {"X-Test": 1}}, header_error),
+            (
+                {"headers": {"X-Test": f"{marker}\nX-Injected: yes"}},
+                "header names and values must not contain CR or LF",
+            ),
+            ({"tls": {"ca_file": ""}}, "ca_file must be a non-empty string"),
+            ({"tls": {marker: True}}, "unknown tls key"),
+            ({"tls": {"disable_hostname_validation": "true"}}, "disable_hostname_validation must be a boolean"),
+            ({"tls": {"cert_file": "/tmp/cert.pem"}}, "tls cert_file and key_file must be given together"),
+            ({"heart_beat": 0}, heart_beat_error),
+            ({"heart_beat": 1.5}, heart_beat_error),
+            ({"heart_beat": 3601}, heart_beat_error),
+            ({"buffer_ms": 0}, buffer_error),
+            ({"buffer_ms": 30}, buffer_error),
+            ({"buffer_ms": 1020}, buffer_error),
+            ({"no_reconnect": "true"}, "no_reconnect must be a boolean"),
+            ({"suppress_log": "true"}, "suppress_log must be a boolean"),
+            ({"disable_audiofiles": 1}, "disable_audiofiles must be a boolean"),
+        )
+        cases = encoded_cases
+        cases += tuple((raw(text), message, message) for text, message in json_cases)
+        cases += tuple((encode_json(config), message, message) for config, message in config_cases)
+        for config, message, log_fragment in cases:
+            with self.subTest(message=message, config=config):
+                self.expect_module_errors(log_fragment)
+                response = assert_error(
+                    self,
+                    f"uuid_openai_audio_stream {self.uuid} start {MOCK_URL} mono send stream=bad config={config}",
+                    f"Invalid start config: {message}",
+                )
+                self.assertTrue(response.endswith(" [stream=bad]"), response)
+                self.assertNotIn(marker, response)
+        valid = encode_json(NAMED_STREAM_CONFIG)
+        assert_error(
+            self,
+            f"uuid_openai_audio_stream {self.uuid} start {MOCK_URL} mono send stream=bad config={valid} config={valid}",
+            "Specify only one start config",
+        )
+        self.command("bad", f"pause config={valid}", expected_error="Only start accepts config=")
+        self.assertNotIn(marker, "\n".join(self.module_log_lines()))
+        self.assertEqual(self.list_streams(), [])
+        self.start_stream(stream="bad", direction="send")
+        self.stop_stream(stream="bad")
+
+    def test_mistyped_start_config_never_reaches_the_log(self):
+        config = encode_json({"api_key": "mistyped-config-marker"})
+        start = f"uuid_openai_audio_stream {self.uuid} start"
+        for command, log_fragment in (
+            (f"{start} {MOCK_URL} mono confg={config}", None),
+            (f"{start} {MOCK_URL} mono Config={config}", None),
+            (f"uuid_openai_audio_stream {self.uuid} config={config} start {MOCK_URL} mono", "unsupported"),
+            (f"uuid_raw_audio_stream config={config} {self.uuid} start {MOCK_URL} mono", "Error locating session"),
+            (f"{start} {MOCK_URL} mono {config}", "invalid send sample rate"),
+            (f"{start} {MOCK_URL} recv {config}", "invalid playback sample rate"),
+            (f'{start} {MOCK_URL} mono "config={config}"', "invalid send sample rate"),
+            (f"{start} {MOCK_URL} 'mono config={config}'", "invalid mix type"),
+            (f"{start} {MOCK_URL} mono\tconfig={config}", "invalid mix type"),
+            (f"{start} '{MOCK_URL} config={config}' mono", "invalid websocket uri"),
+            (f"{start} {MOCK_URL} mono send 24k config = {config}", "unexpected argument"),
+            (f"{start} {MOCK_URL} mono send config=e30= {config}", "invalid send sample rate"),
+            (f"uuid_openai_audio_stream {self.uuid} 'start {MOCK_URL} config={config}' x", "unsupported"),
+            (f"uuid_openai_audio_stream '{self.uuid} start config={config}' x", "Error locating session"),
+            (f"uuid_openai_audio_stream {self.uuid} mute 'send config={config}'", "invalid mute target"),
+        ):
+            with self.subTest(command=command.replace(config, "<config>")):
+                if log_fragment:
+                    self.expect_module_errors(log_fragment)
+                assert_error(self, command, None if log_fragment else "Unknown option; expected stream= or config=")
+        self.assertNotIn(config, "\n".join(self.module_log_lines()))
+
+    def test_mistyped_stop_selector_does_not_stop_the_default_stream(self):
+        self.start_stream()
+        self.start_stream(stream="observer", direction="send")
+        for argument, message in (
+            ("Stream=observer", "Unknown option; expected stream= or config="),
+            ("steam=observer", "Unknown option; expected stream= or config="),
+            ("observer", "Stop selects a stream with stream=<name> [stream=default]"),
+        ):
+            with self.subTest(argument=argument):
+                assert_error(self, f"uuid_openai_audio_stream {self.uuid} stop {argument}", message)
+        self.assertEqual({item["name"] for item in self.list_streams()}, {"default", "observer"})
+        self.stop_stream()
+        self.stop_stream(stream="observer")
+
+    def test_late_stop_payload_of_suppressed_stream_is_not_logged(self):
+        config = {**NAMED_STREAM_CONFIG, "suppress_log": True}
+        self.start_stream(f"{MOCK_URL}/close-on-command", stream="private", direction="send", config=config)
+        self.command("private", f"send_json {encode_json({'type': 'integration.close'})}")
+        self.assertTrue(wait_until(lambda: self.list_streams() == []))
+        payload = encode_json({"type": "integration.final", "marker": "late-stop-marker"})
+        self.expect_module_errors("no media bug found for stream private")
+        self.command("private", f"stop {payload}", expected_error="Stream not found")
+        self.assertNotIn(payload, "\n".join(self.module_log_lines()))
+
+    def test_stopping_a_send_stream_keeps_the_playback_reservation(self):
+        self.start_stream(stream="bot")
+        self.start_stream(stream="observer", direction="send")
+        self.stop_stream(stream="observer")
+        self.expect_module_errors("channel already has a stream with playback enabled")
+        self.command("second", f"start {MOCK_URL} recv", expected_error="Playback is already enabled by stream 'bot'")
+        self.stop_stream(stream="bot")
+
+    def test_log_suppression_combines_channel_and_stream_config(self):
+        secret = "named-suppression-marker"
+        for source in ("channel", "config"):
+            with self.subTest(source=source):
+                config = NAMED_STREAM_CONFIG
+                if source == "channel":
+                    assert_ok(self, f"uuid_setvar {self.uuid} STREAM_SUPPRESS_LOG true")
+                else:
+                    config = {**NAMED_STREAM_CONFIG, "suppress_log": True}
+                self.start_stream(f"{MOCK_URL}/suppress-log-named", stream="private", direction="send", config=config)
+                assert_ok(self, f"uuid_setvar {self.uuid} STREAM_SUPPRESS_LOG false")
+                self.start_stream(stream="public", direction="send")
+                self.expect_module_errors("WebSocket error response received (payload suppressed)")
+                with FreeSwitchEventSocket(self.uuid) as socket:
+                    self.trigger_response(
+                        "error-response-sent",
+                        {"type": "response.create", "metadata": {"marker": secret}},
+                        stream="private",
+                    )
+                    event = socket.wait_for(JSON_EVENT, predicate=lambda item: secret in item.get("_body", ""))
+                    self.assertIsNotNone(event)
+                    self.assertEqual(event["Stream-Name"], "private")
+                self.stop_stream(
+                    stream="private",
+                    final_payload={"type": "integration.final", "marker": secret},
+                )
+                self.stop_stream(stream="public")
+        logs = "\n".join(self.module_log_lines())
+        self.assertNotIn(secret, logs)
+        self.assertNotIn(encode_json({"type": "integration.final", "marker": secret}), logs)
 
     def test_terminal_close_of_paused_stream_cleans_up_only_that_instance(self):
         self.start_stream(
@@ -465,7 +823,7 @@ class StreamInstancesTest(ModuleIntegrationBase):
         self.start_stream(stream="observer", direction="send")
         self.expect_module_errors("WebSocket connection error")
         with FreeSwitchEventSocket(self.uuid) as socket:
-            self.command("speaker", "start ws://127.0.0.1:1 recv")
+            self.command("speaker", f"start ws://127.0.0.1:1 recv config={encode_json(NAMED_STREAM_CONFIG)}")
             self.wait_for_stream_event(socket, CONNECTION_ERROR_EVENT, "speaker")
             self.assertTrue(wait_until(lambda: "audio_stream:speaker" not in api(f"uuid_buglist {self.uuid}")))
             self.assertEqual([item["name"] for item in self.list_streams()], ["observer"])

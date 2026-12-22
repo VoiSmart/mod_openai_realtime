@@ -2,6 +2,7 @@
 #define MOD_OPENAI_AUDIO_STREAM_H
 
 #include <stdint.h>
+#include <string.h>
 
 #include <speex/speex_resampler.h>
 #include <switch.h>
@@ -28,10 +29,15 @@
 typedef void (*responseHandler_t)(switch_core_session_t *session, const char *stream_name, const char *eventName,
                                   const char *json);
 
+/* Connection settings parsed from a start config= argument; opaque to C. */
+typedef struct stream_config stream_config_t;
+
 typedef struct {
     const char *name;
     const char *bug_name;
     const char *ws_uri;
+    /* Borrowed until startup returns. Without it, only the default stream reads channel variables. */
+    const stream_config_t *config;
     int send_rate;
     int playback_rate;
     int channels;
@@ -60,7 +66,6 @@ struct private_data {
     void *cpp_context;
     uint32_t sampling;
     int channels;
-    switch_bool_t suppress_log;
     switch_atomic_t audio_paused;
     switch_atomic_t user_audio_muted;
     switch_atomic_t openai_audio_muted;
@@ -71,6 +76,11 @@ struct private_data {
 };
 
 typedef struct private_data private_t;
+
+/* Bug names are MY_BUG_NAME for the default stream and MY_BUG_NAME ":<name>" for the others. */
+static inline const char *stream_name_from_bug(const char *bug_name) {
+    return strcmp(bug_name, MY_BUG_NAME) == 0 ? STREAM_DEFAULT_NAME : bug_name + sizeof(MY_BUG_NAME);
+}
 
 enum notifyEvent_t { CONNECT_SUCCESS, CONNECT_ERROR, CONNECTION_DROPPED, MESSAGE };
 

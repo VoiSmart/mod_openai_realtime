@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -28,6 +30,21 @@
 #include "playback_queue.h"
 #include "stream_protocol.h"
 
+// Connection settings of one stream: from its start config=, or from channel variables for a default
+// stream started without one. Named streams without config= keep these defaults.
+struct stream_config {
+    int heartbeat_seconds = 0;
+    bool suppress_log = false;
+    int capture_packet_count = 1;
+    bool disable_reconnect = false;
+    std::string tls_ca_file;
+    std::string tls_key_file;
+    std::string tls_cert_file;
+    bool disable_tls_hostname_validation = false;
+    bool disable_audio_files = false;
+    ix::WebSocketHttpHeaders extra_headers;
+};
+
 namespace {
 
 // A 20 ms mono PCM16 frame at 8 kHz contains 160 samples, or 320 bytes.
@@ -42,8 +59,8 @@ constexpr std::size_t MEDIA_BUG_STEREO_BUFFER_BYTES = SWITCH_RECOMMENDED_BUFFER_
 constexpr std::size_t MAX_WS_MESSAGE_BYTES = std::size_t{8} * 1024U * 1024U;
 constexpr std::size_t PLAYBACK_BUFFER_BYTES = 128000;
 
-struct StreamConfig {
-    // String pointers are borrowed only for the synchronous stream_data_init construction path;
+struct StreamParams {
+    // Pointers are borrowed only for the synchronous stream_data_init construction path;
     // AudioStreamer copies every value it needs and never retains the pointers.
     const char *stream_name;
     const char *bug_name;
@@ -56,19 +73,9 @@ struct StreamConfig {
     uint32_t playback_output_rate;
     int channels;
     responseHandler_t response_handler;
-    bool disable_per_message_deflate;
-    int heartbeat_seconds;
-    bool suppress_log;
-    int capture_packet_count;
-    ix::WebSocketHttpHeaders extra_headers;
-    bool disable_reconnect;
-    const char *tls_ca_file;
-    const char *tls_key_file;
-    const char *tls_cert_file;
-    bool disable_tls_hostname_validation;
-    bool disable_audio_files;
     bool start_muted;
     bool raw_audio_mode;
+    stream_config settings;
 };
 
 // Persistent buffers for stream_frame to avoid per-frame heap allocations
@@ -87,53 +94,44 @@ struct StreamBuffers {
 
 class AudioStreamer {
   public:
-    AudioStreamer(const char *session_id, const StreamConfig& config, private_t *context)
-        : m_sessionId(session_id), m_streamName(config.stream_name), m_logId(m_sessionId + "/" + m_streamName),
-          m_notify(config.response_handler), m_suppress_log(config.suppress_log), m_playFile(0),
-          m_playback_input_rate(config.playback_input_rate), m_playback_output_rate(config.playback_output_rate),
-          m_playback_queue(static_cast<std::size_t>(config.playback_output_rate) * MAX_PLAYBACK_QUEUE_SECONDS,
+    AudioStreamer(const char *session_id, const StreamParams& params, private_t *context)
+        : m_sessionId(session_id), m_streamName(params.stream_name), m_logId(m_sessionId + "/" + m_streamName),
+          m_notify(params.response_handler), m_suppress_log(params.settings.suppress_log), m_playFile(0),
+          m_playback_input_rate(params.playback_input_rate), m_playback_output_rate(params.playback_output_rate),
+          m_playback_queue(static_cast<std::size_t>(params.playback_output_rate) * MAX_PLAYBACK_QUEUE_SECONDS,
                            MAX_AUDIO_CHUNK_SAMPLES),
-          m_disable_audiofiles(config.disable_audio_files), m_raw_audio_mode(config.raw_audio_mode),
+          m_disable_audiofiles(params.settings.disable_audio_files), m_raw_audio_mode(params.raw_audio_mode),
           m_context(context) {
 
+        const stream_config& settings = params.settings;
         ix::SocketTLSOptions tlsOptions;
 
-        webSocket.setUrl(config.websocket_uri);
+        webSocket.setUrl(params.websocket_uri);
 
         // NONE disables certificate validation; SYSTEM selects the platform CA bundle.
-        if (config.tls_ca_file) {
-            tlsOptions.caFile = config.tls_ca_file;
+        if (!settings.tls_ca_file.empty()) {
+            tlsOptions.caFile = settings.tls_ca_file;
         }
 
-        if (config.tls_key_file) {
-            tlsOptions.keyFile = config.tls_key_file;
-        }
-
-        if (config.tls_cert_file) {
-            tlsOptions.certFile = config.tls_cert_file;
-        }
-
-        tlsOptions.disable_hostname_validation = config.disable_tls_hostname_validation;
+        tlsOptions.keyFile = settings.tls_key_file;
+        tlsOptions.certFile = settings.tls_cert_file;
+        tlsOptions.disable_hostname_validation = settings.disable_tls_hostname_validation;
         webSocket.setTLSOptions(tlsOptions);
 
         // Keep idle connections alive through intermediaries that enforce inactivity timeouts.
-        if (config.heartbeat_seconds)
-            webSocket.setPingInterval(config.heartbeat_seconds);
+        if (settings.heartbeat_seconds)
+            webSocket.setPingInterval(settings.heartbeat_seconds);
 
-        // IXWebSocket offers per-message deflate only when enabled, which the module never does: this is a no-op.
-        if (config.disable_per_message_deflate)
-            webSocket.disablePerMessageDeflate();
+        if (!settings.extra_headers.empty())
+            webSocket.setExtraHeaders(settings.extra_headers);
 
-        if (!config.extra_headers.empty())
-            webSocket.setExtraHeaders(config.extra_headers);
-
-        if (config.disable_reconnect)
+        if (settings.disable_reconnect)
             webSocket.disableAutomaticReconnection();
 
         webSocket.setOnMessageCallback(
             [this](const ix::WebSocketMessagePtr& message) { handleWebSocketMessage(message); });
 
-        if (config.receive_audio && m_playback_input_rate != m_playback_output_rate) {
+        if (params.receive_audio && m_playback_input_rate != m_playback_output_rate) {
             int err = 0;
             m_resampler =
                 speex_resampler_init(1, m_playback_input_rate, m_playback_output_rate, SWITCH_RESAMPLE_QUALITY, &err);
@@ -840,8 +838,8 @@ class AudioStreamer {
 
 class StreamRuntime {
   public:
-    StreamRuntime(const char *session_id, const StreamConfig& config, private_t *owner)
-        : m_streamer(new AudioStreamer(session_id, config, owner)) {}
+    StreamRuntime(const char *session_id, const StreamParams& params, private_t *owner)
+        : m_streamer(new AudioStreamer(session_id, params, owner)) {}
 
     AudioStreamer *streamer() {
         return m_streamer.get();
@@ -922,7 +920,7 @@ void release_lifecycle_lock(LifecycleLockHandle *handle) noexcept {
     delete handle;
 }
 
-switch_status_t stream_data_init(private_t *tech_pvt, switch_core_session_t *session, const StreamConfig& config) {
+switch_status_t stream_data_init(private_t *tech_pvt, switch_core_session_t *session, const StreamParams& params) {
     int err = RESAMPLER_ERR_SUCCESS;
 
     switch_memory_pool_t *pool = switch_core_session_get_pool(session);
@@ -931,21 +929,20 @@ switch_status_t stream_data_init(private_t *tech_pvt, switch_core_session_t *ses
 
     strncpy(tech_pvt->sessionId, switch_core_session_get_uuid(session), MAX_SESSION_ID - 1);
     tech_pvt->sessionId[MAX_SESSION_ID - 1] = '\0';
-    switch_copy_string(tech_pvt->bug_name, config.bug_name, sizeof(tech_pvt->bug_name));
-    tech_pvt->send_audio = config.send_audio ? SWITCH_TRUE : SWITCH_FALSE;
-    tech_pvt->receive_audio = config.receive_audio ? SWITCH_TRUE : SWITCH_FALSE;
-    tech_pvt->sampling = config.capture_output_rate;
-    tech_pvt->rtp_packets = config.capture_packet_count;
-    tech_pvt->channels = config.channels;
-    tech_pvt->suppress_log = config.suppress_log ? SWITCH_TRUE : SWITCH_FALSE;
+    switch_copy_string(tech_pvt->bug_name, params.bug_name, sizeof(tech_pvt->bug_name));
+    tech_pvt->send_audio = params.send_audio ? SWITCH_TRUE : SWITCH_FALSE;
+    tech_pvt->receive_audio = params.receive_audio ? SWITCH_TRUE : SWITCH_FALSE;
+    tech_pvt->sampling = params.capture_output_rate;
+    tech_pvt->rtp_packets = params.settings.capture_packet_count;
+    tech_pvt->channels = params.channels;
     switch_atomic_set(&tech_pvt->audio_paused, 0);
-    switch_atomic_set(&tech_pvt->user_audio_muted, config.start_muted ? 1 : 0);
+    switch_atomic_set(&tech_pvt->user_audio_muted, params.start_muted ? 1 : 0);
     switch_atomic_set(&tech_pvt->openai_audio_muted, 0);
     switch_atomic_set(&tech_pvt->close_requested, 0);
 
-    const size_t buflen = static_cast<size_t>(FRAME_SIZE_8000) * config.capture_output_rate / 8000 * config.channels *
-                          config.capture_packet_count;
-    if (config.receive_audio &&
+    const size_t buflen = static_cast<size_t>(FRAME_SIZE_8000) * params.capture_output_rate / 8000 * params.channels *
+                          params.settings.capture_packet_count;
+    if (params.receive_audio &&
         switch_buffer_create(pool, &tech_pvt->playback_buffer, PLAYBACK_BUFFER_BYTES) != SWITCH_STATUS_SUCCESS) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                           "%s: Error creating playback buffer.\n", tech_pvt->sessionId);
@@ -956,7 +953,7 @@ switch_status_t stream_data_init(private_t *tech_pvt, switch_core_session_t *ses
     // boundary. tech_pvt was memset to zero, so the caller's destroy_tech_pvt() safely tears down
     // whatever was already built.
     try {
-        tech_pvt->cpp_context = static_cast<void *>(new StreamRuntime(tech_pvt->sessionId, config, tech_pvt));
+        tech_pvt->cpp_context = static_cast<void *>(new StreamRuntime(tech_pvt->sessionId, params, tech_pvt));
     } catch (const std::exception& e) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                           "%s: failed to initialize stream context: %s\n", tech_pvt->sessionId, e.what());
@@ -984,17 +981,17 @@ switch_status_t stream_data_init(private_t *tech_pvt, switch_core_session_t *ses
     }
     tech_pvt->registry = registry;
 
-    if (config.send_audio && switch_buffer_create(pool, &tech_pvt->sbuffer, buflen) != SWITCH_STATUS_SUCCESS) {
+    if (params.send_audio && switch_buffer_create(pool, &tech_pvt->sbuffer, buflen) != SWITCH_STATUS_SUCCESS) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s: Error creating switch buffer.\n",
                           tech_pvt->sessionId);
         return SWITCH_STATUS_FALSE;
     }
 
-    if (config.send_audio && config.capture_output_rate != config.capture_input_rate) {
+    if (params.send_audio && params.capture_output_rate != params.capture_input_rate) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "(%s) resampling from %u to %u\n",
-                          tech_pvt->sessionId, config.capture_input_rate, config.capture_output_rate);
-        tech_pvt->resampler = speex_resampler_init(config.channels, config.capture_input_rate,
-                                                   config.capture_output_rate, SWITCH_RESAMPLE_QUALITY, &err);
+                          tech_pvt->sessionId, params.capture_input_rate, params.capture_output_rate);
+        tech_pvt->resampler = speex_resampler_init(params.channels, params.capture_input_rate,
+                                                   params.capture_output_rate, SWITCH_RESAMPLE_QUALITY, &err);
         if (0 != err) {
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                               "Error initializing resampler: %s.\n", speex_resampler_strerror(err));
@@ -1117,11 +1114,360 @@ bool find_session_context(switch_core_session_t *session, const char *bug_name, 
     }
     if (!context.bug) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "%s failed: no media bug found for %s.\n", operation, bug_name);
+                          "%s failed: no media bug found for stream %s.\n", operation, stream_name_from_bug(bug_name));
         stream_fail(error, "Stream not found");
         return false;
     }
     return true;
+}
+
+// Decodes one complete JSON value from structurally valid Base64. Logs start with operation, name the
+// failed check and include payload text only when log_details allows it. The caller deletes the tree.
+cJSON *parse_base64_json(switch_core_session_t *session, const char *base64_input, std::string& decoded,
+                         const char *operation, bool log_details, stream_error_t *error) {
+    if (!base64_input || !*base64_input) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s failed: input is empty.\n",
+                          operation);
+        stream_fail(error, "JSON payload is empty");
+        return nullptr;
+    }
+    try {
+        decoded = base64_decode_strict(base64_input);
+    } catch (const std::exception& e) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s failed: base64 decode error: %s\n",
+                          operation, e.what());
+        stream_fail(error, "Invalid Base64 JSON payload");
+        return nullptr;
+    }
+    if (decoded.empty()) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s base64 decode failed.\n",
+                          operation);
+        stream_fail(error, "JSON payload is empty");
+        return nullptr;
+    }
+    if (decoded.find('\0') != std::string::npos) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                          "%s failed: decoded JSON contains a NUL byte.\n", operation);
+        stream_fail(error, "JSON payload contains a NUL byte");
+        return nullptr;
+    }
+    if (!stream_protocol::is_valid_utf8(decoded.c_str())) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                          "%s failed: decoded JSON contains invalid UTF-8.\n", operation);
+        stream_fail(error, "JSON payload is not valid UTF-8");
+        return nullptr;
+    }
+    if (stream_protocol::json_depth_exceeded(decoded.c_str(), MAX_JSON_DEPTH)) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                          "%s failed: JSON nested deeper than %d levels.\n", operation, MAX_JSON_DEPTH);
+        stream_fail(error, "JSON payload exceeds maximum nesting depth");
+        return nullptr;
+    }
+
+    const char *parse_end = decoded.c_str();
+    cJSON *json = cJSON_ParseWithOpts(decoded.c_str(), &parse_end, 1);
+    if (!json) {
+        if (log_details) {
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                              "%s failed: invalid JSON. Error near: %s\n", operation,
+                              parse_end ? parse_end : "unknown");
+        } else {
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                              "%s failed: invalid JSON (details suppressed).\n", operation);
+        }
+        stream_fail(error, "Payload is not a complete JSON value");
+    }
+    return json;
+}
+
+// Start config errors name schema keys only: values and unknown keys may contain credentials.
+bool config_fail(stream_error_t *error, const char *detail) {
+    if (error) {
+        switch_snprintf(error->message, sizeof(error->message), "Invalid start config: %s", detail);
+    }
+    return false;
+}
+
+bool config_key_fail(stream_error_t *error, const char *key, const char *requirement) {
+    if (error) {
+        switch_snprintf(error->message, sizeof(error->message), "Invalid start config: %s %s", key, requirement);
+    }
+    return false;
+}
+
+// Every key must be known and appear once. The error names the table entry, never the input key.
+bool check_config_keys(const cJSON *object, std::initializer_list<const char *> known, const char *unknown,
+                       stream_error_t *error) {
+    std::unordered_set<std::string> seen;
+    for (const cJSON *item = object->child; item; item = item->next) {
+        const auto key = std::find_if(known.begin(), known.end(), [item](const char *name) {
+            return item->string && std::strcmp(name, item->string) == 0;
+        });
+        if (key == known.end()) {
+            return config_fail(error, unknown);
+        }
+        if (!seen.insert(*key).second) {
+            return config_key_fail(error, *key, "is duplicated");
+        }
+    }
+    return true;
+}
+
+// The readers leave value unchanged when the key is absent.
+bool read_config_bool(const cJSON *object, const char *key, bool& value, stream_error_t *error) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (!item) {
+        return true;
+    }
+    if (!cJSON_IsBool(item)) {
+        return config_key_fail(error, key, "must be a boolean");
+    }
+    value = cJSON_IsTrue(item) != 0;
+    return true;
+}
+
+bool read_config_string(const cJSON *object, const char *key, std::string& value, stream_error_t *error) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (!item) {
+        return true;
+    }
+    if (!cJSON_IsString(item) || !*item->valuestring) {
+        return config_key_fail(error, key, "must be a non-empty string");
+    }
+    value = item->valuestring;
+    return true;
+}
+
+bool read_config_int(const cJSON *object, const char *key, int step, int max, int& value, const char *requirement,
+                     stream_error_t *error) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (!item) {
+        return true;
+    }
+    if (!cJSON_IsNumber(item) || !(item->valuedouble >= step && item->valuedouble <= max) ||
+        std::fmod(item->valuedouble, step) != 0.0) {
+        return config_key_fail(error, key, requirement);
+    }
+    value = static_cast<int>(item->valuedouble);
+    return true;
+}
+
+// cJSON decodes \u0000 and malformed \u escapes to a terminator, silently truncating the key or value.
+bool has_truncating_escape(const std::string& json) {
+    for (std::size_t i = json.find('\\'); i != std::string::npos; i = json.find('\\', i + 2)) {
+        if (json.compare(i, 2, "\\u") != 0) {
+            continue;
+        }
+        const std::string digits = json.substr(i + 2, 4);
+        if (digits.size() < 4 || digits == "0000" ||
+            digits.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_line_break(const char *text) {
+    return std::strpbrk(text, "\r\n") != nullptr;
+}
+
+bool parse_config_headers(const cJSON *headers, ix::WebSocketHttpHeaders& result, stream_error_t *error) {
+    if (!cJSON_IsObject(headers)) {
+        return config_fail(error, "headers must be an object of string values");
+    }
+    for (const cJSON *header = headers->child; header; header = header->next) {
+        if (!header->string || !*header->string || !cJSON_IsString(header) || !header->valuestring) {
+            return config_fail(error, "headers must map non-empty names to string values");
+        }
+        if (has_line_break(header->string) || has_line_break(header->valuestring)) {
+            return config_fail(error, "header names and values must not contain CR or LF");
+        }
+        // The header map compares names case-insensitively, as HTTP does.
+        if (!result.emplace(header->string, header->valuestring).second) {
+            return config_fail(error, "duplicate header name");
+        }
+    }
+    return true;
+}
+
+bool parse_config_tls(const cJSON *tls, stream_config& config, stream_error_t *error) {
+    if (!cJSON_IsObject(tls)) {
+        return config_fail(error, "tls must be an object");
+    }
+    if (!check_config_keys(tls, {"ca_file", "cert_file", "key_file", "disable_hostname_validation"},
+                           "unknown tls key; expected ca_file, cert_file, key_file or disable_hostname_validation",
+                           error) ||
+        !read_config_string(tls, "ca_file", config.tls_ca_file, error) ||
+        !read_config_string(tls, "cert_file", config.tls_cert_file, error) ||
+        !read_config_string(tls, "key_file", config.tls_key_file, error) ||
+        !read_config_bool(tls, "disable_hostname_validation", config.disable_tls_hostname_validation, error)) {
+        return false;
+    }
+    if (config.tls_cert_file.empty() != config.tls_key_file.empty()) {
+        return config_fail(error, "tls cert_file and key_file must be given together");
+    }
+    return true;
+}
+
+// The schema is closed: unknown keys, wrong types and duplicates fail rather than leaving a stream
+// silently unauthenticated or misconfigured.
+bool parse_start_config(const cJSON *root, stream_config& config, stream_error_t *error) {
+    if (!cJSON_IsObject(root)) {
+        return config_fail(error, "expected a JSON object");
+    }
+    std::string api_key;
+    int buffer_ms = 20;
+    if (!check_config_keys(root,
+                           {"api_key", "headers", "tls", "heart_beat", "buffer_ms", "no_reconnect", "suppress_log",
+                            "disable_audiofiles"},
+                           "unknown key; expected api_key, headers, tls, heart_beat, buffer_ms, no_reconnect, "
+                           "suppress_log or disable_audiofiles",
+                           error) ||
+        !read_config_string(root, "api_key", api_key, error) ||
+        !read_config_int(root, "heart_beat", 1, MAX_HEARTBEAT_SECONDS, config.heartbeat_seconds,
+                         "must be an integer from 1 to 3600", error) ||
+        !read_config_int(root, "buffer_ms", 20, MAX_STREAM_BUFFER_MS, buffer_ms,
+                         "must be a multiple of 20 from 20 to 1000", error) ||
+        !read_config_bool(root, "no_reconnect", config.disable_reconnect, error) ||
+        !read_config_bool(root, "suppress_log", config.suppress_log, error) ||
+        !read_config_bool(root, "disable_audiofiles", config.disable_audio_files, error)) {
+        return false;
+    }
+    config.capture_packet_count = buffer_ms / 20;
+    const cJSON *headers = cJSON_GetObjectItemCaseSensitive(root, "headers");
+    const cJSON *tls = cJSON_GetObjectItemCaseSensitive(root, "tls");
+    if ((headers && !parse_config_headers(headers, config.extra_headers, error)) ||
+        (tls && !parse_config_tls(tls, config, error))) {
+        return false;
+    }
+    if (!api_key.empty()) {
+        if (has_line_break(api_key.c_str())) {
+            return config_fail(error, "api_key must not contain CR or LF");
+        }
+        if (config.extra_headers.count("Authorization")) {
+            return config_fail(error, "use either api_key or an Authorization header");
+        }
+        config.extra_headers["Authorization"] = "Bearer " + api_key;
+    }
+    return true;
+}
+
+// Channel variables configure the default stream started without config=. Unlike config=, invalid values
+// are ignored with a warning; only line breaks in the headers or API key fail the start.
+bool read_channel_config(switch_core_session_t *session, switch_channel_t *channel, stream_config& config,
+                         stream_error_t *error) {
+    config.disable_reconnect = switch_channel_var_true(channel, "STREAM_NO_RECONNECT");
+    config.disable_tls_hostname_validation = switch_channel_var_true(channel, "STREAM_TLS_DISABLE_HOSTNAME_VALIDATION");
+    const char *tls_ca_file = switch_channel_get_variable(channel, "STREAM_TLS_CA_FILE");
+    const char *tls_key_file = switch_channel_get_variable(channel, "STREAM_TLS_KEY_FILE");
+    const char *tls_cert_file = switch_channel_get_variable(channel, "STREAM_TLS_CERT_FILE");
+    config.tls_ca_file = tls_ca_file ? tls_ca_file : "";
+    config.tls_key_file = tls_key_file ? tls_key_file : "";
+    config.tls_cert_file = tls_cert_file ? tls_cert_file : "";
+
+    const char *heart_beat = switch_channel_get_variable(channel, "STREAM_HEART_BEAT");
+    if (heart_beat) {
+        char *endptr;
+        long value = strtol(heart_beat, &endptr, 10);
+        if (*endptr == '\0' && endptr != heart_beat && value > 0 && value <= MAX_HEARTBEAT_SECONDS) {
+            config.heartbeat_seconds = (int)value;
+        } else {
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                              "%s: STREAM_HEART_BEAT of %s is not between 1 and %d seconds. Ignoring.\n",
+                              switch_channel_get_name(channel), heart_beat, MAX_HEARTBEAT_SECONDS);
+        }
+    }
+
+    const char *buffer_size = switch_channel_get_variable(channel, "STREAM_BUFFER_SIZE");
+    if (buffer_size) {
+        char *endptr;
+        long bSize = strtol(buffer_size, &endptr, 10);
+        if (*endptr != '\0' || endptr == buffer_size || bSize < 20 || bSize > MAX_STREAM_BUFFER_MS || bSize % 20 != 0) {
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                              "%s: Buffer size of %s is not a multiple of 20ms between 20 and %d. Using default "
+                              "20ms.\n",
+                              switch_channel_get_name(channel), buffer_size, MAX_STREAM_BUFFER_MS);
+        } else {
+            config.capture_packet_count = (int)(bSize / 20);
+        }
+    }
+
+    const char *openai_api_key = switch_channel_get_variable(channel, "STREAM_OPENAI_API_KEY");
+    const char *configured_extra = switch_channel_get_variable(channel, "STREAM_EXTRA_HEADERS");
+    if (configured_extra) {
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> headers_json(cJSON_Parse(configured_extra), cJSON_Delete);
+        if (!headers_json || headers_json->type != cJSON_Object) {
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
+                              openai_api_key ? SWITCH_LOG_WARNING : SWITCH_LOG_ERROR,
+                              "STREAM_EXTRA_HEADERS is not a valid JSON object, ignoring it.\n");
+        } else {
+            for (cJSON *header = headers_json->child; header; header = header->next) {
+                if (header->type != cJSON_String || !header->valuestring || !header->string || !*header->string) {
+                    switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                                      "Skipping extra header with invalid name or non-string value\n");
+                    continue;
+                }
+                if (has_line_break(header->string) || has_line_break(header->valuestring)) {
+                    stream_fail(error, "STREAM_EXTRA_HEADERS names and values must not contain CR or LF");
+                    return false;
+                }
+                config.extra_headers[header->string] = header->valuestring;
+            }
+        }
+    }
+
+    if (openai_api_key) {
+        if (has_line_break(openai_api_key)) {
+            stream_fail(error, "STREAM_OPENAI_API_KEY must not contain CR or LF");
+            return false;
+        }
+        // IXWebSocket compares header names case-insensitively; the API key takes precedence.
+        config.extra_headers["Authorization"] = "Bearer " + std::string(openai_api_key);
+    } else if (config.extra_headers.find("Authorization") == config.extra_headers.end()) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                          "STREAM_OPENAI_API_KEY is not set; no Authorization header configured.\n");
+    }
+    return true;
+}
+
+bool legacy_raw_audio_mode(switch_core_session_t *session, switch_channel_t *channel, bool api_raw_audio) {
+    if (!switch_channel_var_true(channel, "STREAM_RAW_AUDIO")) {
+        return api_raw_audio;
+    }
+    if (api_raw_audio) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                          "STREAM_RAW_AUDIO is deprecated and unnecessary when using uuid_raw_audio_stream. "
+                          "Remove the channel variable; raw audio mode is already enabled by the API.\n");
+    } else {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                          "STREAM_RAW_AUDIO is deprecated and will be removed in the next major release. "
+                          "Use uuid_raw_audio_stream <uuid> start ... to enable raw audio mode.\n");
+    }
+    return true;
+}
+
+// Variables that configure only the default stream started without config=. The privacy variables
+// STREAM_SUPPRESS_LOG and STREAM_DISABLE_AUDIOFILES are absent: they apply to every stream.
+const char *const DEFAULT_STREAM_VARIABLES[] = {
+    "STREAM_OPENAI_API_KEY", "STREAM_EXTRA_HEADERS", "STREAM_TLS_CA_FILE",
+    "STREAM_TLS_KEY_FILE",   "STREAM_TLS_CERT_FILE", "STREAM_TLS_DISABLE_HOSTNAME_VALIDATION",
+    "STREAM_HEART_BEAT",     "STREAM_BUFFER_SIZE",   "STREAM_NO_RECONNECT",
+    "STREAM_RAW_AUDIO",
+};
+
+void warn_ignored_channel_variables(switch_core_session_t *session, switch_channel_t *channel, const char *name) {
+    std::string ignored;
+    for (const char *variable : DEFAULT_STREAM_VARIABLES) {
+        if (switch_channel_get_variable(channel, variable)) {
+            ignored += ignored.empty() ? "" : ", ";
+            ignored += variable;
+        }
+    }
+    if (!ignored.empty()) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                          "Stream %s has no config=; ignoring default-stream channel variables: %s\n", name,
+                          ignored.c_str());
+    }
 }
 
 } // namespace
@@ -1137,6 +1483,39 @@ void stream_session_lifecycle_unlock(void *handle) {
 
 int validate_ws_uri(const char *url, char *wsUri) {
     return stream_protocol::validate_ws_uri(url, wsUri, MAX_WS_URI) ? 1 : 0;
+}
+
+switch_status_t stream_config_parse(switch_core_session_t *session, const char *encoded, stream_config_t **config,
+                                    stream_error_t *error) {
+    *config = nullptr;
+    try {
+        // The decoded text carries credentials: never log it, whatever the suppression settings.
+        std::string decoded;
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
+            parse_base64_json(session, encoded, decoded, "start config", false, nullptr), cJSON_Delete);
+        if (!root) {
+            return stream_fail(error, "Invalid start config: not valid Base64-encoded JSON");
+        }
+        std::unique_ptr<stream_config> parsed(new stream_config());
+        stream_error_t config_error = {};
+        const bool valid = has_truncating_escape(decoded)
+                               ? config_fail(&config_error, "\\u0000 and malformed \\u escapes are not allowed")
+                               : parse_start_config(root.get(), *parsed, &config_error);
+        if (!valid) {
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s\n", config_error.message);
+            return stream_fail(error, config_error.message);
+        }
+        *config = parsed.release();
+        return SWITCH_STATUS_SUCCESS;
+    } catch (const std::exception& e) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Failed to parse start config: %s\n",
+                          e.what());
+        return stream_fail(error, "Failed to parse start config");
+    }
+}
+
+void stream_config_free(stream_config_t *config) {
+    delete config;
 }
 
 switch_status_t stream_session_list(switch_core_session_t *session, const char *bug_name, char **json,
@@ -1155,8 +1534,7 @@ switch_status_t stream_session_list(switch_core_session_t *session, const char *
             if (bug_name && strcmp(data->bug_name, bug_name) != 0) {
                 continue;
             }
-            const char *name =
-                strcmp(data->bug_name, MY_BUG_NAME) == 0 ? STREAM_DEFAULT_NAME : data->bug_name + sizeof(MY_BUG_NAME);
+            const char *name = stream_name_from_bug(data->bug_name);
             const char *direction = data->send_audio ? (data->receive_audio ? "both" : "send") : "recv";
             // Names are validated ASCII identifiers; all other values are fixed strings or booleans.
             status = result.write_function(
@@ -1198,65 +1576,23 @@ switch_status_t stream_session_send_json(switch_core_session_t *session, const c
     AudioStreamer *streamer = audio_streamer(context.data);
     if (!streamer) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream_session_send_json failed: AudioStreamer websocket is null.\n");
+                          "stream_session_send_json failed: stream %s is closing.\n", stream_name_from_bug(bug_name));
         return stream_fail(error, "Stream is closing");
     }
 
-    if (!base64_input || strlen(base64_input) == 0) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream_session_send_json failed: input is empty.\n");
-        return stream_fail(error, "JSON payload is empty");
-    }
     std::string decoded_str;
-    try {
-        decoded_str = base64_decode_strict(base64_input);
-    } catch (const std::exception& e) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream_session_send_json failed: base64 decode error: %s\n", e.what());
-        return stream_fail(error, "Invalid Base64 JSON payload");
-    }
-    if (decoded_str.empty()) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream_session_send_json base64 decode failed.\n");
-        return stream_fail(error, "JSON payload is empty");
-    }
-    if (decoded_str.find('\0') != std::string::npos) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream_session_send_json failed: decoded JSON contains a NUL byte.\n");
-        return stream_fail(error, "JSON payload contains a NUL byte");
-    }
-    if (!stream_protocol::is_valid_utf8(decoded_str.c_str())) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream_session_send_json failed: decoded JSON contains invalid UTF-8.\n");
-        return stream_fail(error, "JSON payload is not valid UTF-8");
-    }
-
-    if (stream_protocol::json_depth_exceeded(decoded_str.c_str(), MAX_JSON_DEPTH)) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream_session_send_json failed: JSON nested deeper than %d levels.\n", MAX_JSON_DEPTH);
-        return stream_fail(error, "JSON payload exceeds maximum nesting depth");
-    }
-
-    const char *parse_end = decoded_str.c_str();
-    cJSON *json_obj = cJSON_ParseWithOpts(decoded_str.c_str(), &parse_end, 1);
+    cJSON *json_obj = parse_base64_json(session, base64_input, decoded_str, "stream_session_send_json",
+                                        !streamer->suppress_log(), error);
     if (!json_obj) {
-        if (streamer->suppress_log()) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "stream_session_send_json failed: invalid JSON (details suppressed).\n");
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "stream_session_send_json failed: invalid JSON. Error near: %s\n",
-                              parse_end ? parse_end : "unknown");
-        }
-        return stream_fail(error, "Payload is not a complete JSON value");
+        return SWITCH_STATUS_FALSE;
     }
-
     cJSON_Delete(json_obj);
 
     // The payload can carry sensitive data (instructions, base64 audio): honor STREAM_SUPPRESS_LOG
     if (!streamer->suppress_log()) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
-                          "stream_session_send_json: sending JSON: %s\n", decoded_str.c_str());
+                          "stream_session_send_json [%s]: sending JSON: %s\n", stream_name_from_bug(bug_name),
+                          decoded_str.c_str());
     }
     if (!streamer->isConnected()) {
         return stream_fail(error, "WebSocket is not connected");
@@ -1287,7 +1623,7 @@ switch_status_t stream_session_set_user_mute(switch_core_session_t *session, con
     private_t *tech_pvt = context.data;
     if (!tech_pvt->send_audio) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream has no send audio capability\n");
+                          "stream %s has no send audio capability\n", stream_name_from_bug(bug_name));
         return stream_fail(error, "Send audio is disabled for this stream");
     }
 
@@ -1297,12 +1633,14 @@ switch_status_t stream_session_set_user_mute(switch_core_session_t *session, con
     const uint32_t last_state = switch_atomic_read(&tech_pvt->user_audio_muted);
     switch_atomic_set(&tech_pvt->user_audio_muted, new_state);
     if (last_state == new_state) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "User audio is already %s\n",
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                          "mod_openai_audio_stream [%s]: send audio is already %s\n", stream_name_from_bug(bug_name),
                           new_state ? "muted" : "unmuted");
         return status;
     }
 
-    switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "User audio %s\n",
+    switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                      "mod_openai_audio_stream [%s]: send audio %s\n", stream_name_from_bug(bug_name),
                       new_state ? "muted" : "unmuted");
 
     if (new_state) {
@@ -1321,7 +1659,8 @@ switch_status_t stream_session_set_user_mute(switch_core_session_t *session, con
             std::vector<uint8_t> silence(bytes, 0);
             if (streamer->sendAudio(silence.data(), silence.size())) {
                 switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
-                                  "Sent %zu bytes of silence after muting user audio\n", silence.size());
+                                  "mod_openai_audio_stream [%s]: sent %zu bytes of silence after muting\n",
+                                  stream_name_from_bug(bug_name), silence.size());
             } else {
                 status = stream_fail(error, "User audio muted; WebSocket did not accept mute silence");
             }
@@ -1342,7 +1681,7 @@ switch_status_t stream_session_set_openai_mute(switch_core_session_t *session, c
     private_t *tech_pvt = context.data;
     if (!tech_pvt->receive_audio) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "stream has no receive audio capability\n");
+                          "stream %s has no receive audio capability\n", stream_name_from_bug(bug_name));
         return stream_fail(error, "Receive audio is disabled for this stream");
     }
 
@@ -1350,10 +1689,12 @@ switch_status_t stream_session_set_openai_mute(switch_core_session_t *session, c
     const uint32_t last_state = switch_atomic_read(&tech_pvt->openai_audio_muted);
     switch_atomic_set(&tech_pvt->openai_audio_muted, new_state);
     if (last_state == new_state) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "OpenAI audio is already %s\n",
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                          "mod_openai_audio_stream [%s]: recv audio is already %s\n", stream_name_from_bug(bug_name),
                           new_state ? "muted" : "unmuted");
     } else {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "OpenAI audio %s\n",
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                          "mod_openai_audio_stream [%s]: recv audio %s\n", stream_name_from_bug(bug_name),
                           new_state ? "muted" : "unmuted");
     }
 
@@ -1363,130 +1704,50 @@ switch_status_t stream_session_set_openai_mute(switch_core_session_t *session, c
 switch_status_t stream_session_init(switch_core_session_t *session, responseHandler_t responseHandler,
                                     uint32_t samples_per_second, const stream_start_options_t *options,
                                     void **ppUserData, stream_error_t *error) {
-    int deflate = 0, heart_beat = 0;
-    bool suppressLog = false;
-    int rtp_packets = 1;
-    bool no_reconnect = false;
-    const char *tls_cafile = NULL;
-    const char *tls_keyfile = NULL;
-    const char *tls_certfile = NULL;
-    const char *openai_api_key = NULL;
-    bool tls_disable_hostname_validation = false;
-    bool disable_audiofiles = false;
-    bool raw_audio_mode = options->raw_audio != SWITCH_FALSE;
-    StreamConfig config{};
-
     switch_channel_t *channel = switch_core_session_get_channel(session);
+    const bool default_stream = std::strcmp(options->name, STREAM_DEFAULT_NAME) == 0;
+    bool raw_audio_mode = options->raw_audio != SWITCH_FALSE;
+    stream_config settings;
+    StreamParams params{};
 
-    if (switch_channel_var_true(channel, "STREAM_MESSAGE_DEFLATE")) {
-        deflate = 1;
+    // Keep allocation failures inside the C++ boundary.
+    try {
+        if (options->config) {
+            settings = *options->config;
+            // Ignoring this variable changes the wire format, so warn about it.
+            if (!raw_audio_mode && switch_channel_var_true(channel, "STREAM_RAW_AUDIO")) {
+                switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                                  "STREAM_RAW_AUDIO is ignored for a stream started with config=; using JSON audio. "
+                                  "Use uuid_raw_audio_stream for raw audio.\n");
+            }
+        } else if (default_stream) {
+            if (!read_channel_config(session, channel, settings, error)) {
+                return SWITCH_STATUS_FALSE;
+            }
+            raw_audio_mode = legacy_raw_audio_mode(session, channel, raw_audio_mode);
+        } else {
+            warn_ignored_channel_variables(session, channel, options->name);
+        }
+    } catch (const std::exception& e) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                          "Failed to read connection settings: %s\n", e.what());
+        return stream_fail(error, "Failed to read connection settings");
     }
 
+    // Channel privacy restrictions apply to every stream: combining them can only hide more.
     if (switch_channel_var_true(channel, "STREAM_SUPPRESS_LOG")) {
-        suppressLog = true;
-    }
-
-    if (switch_channel_var_true(channel, "STREAM_NO_RECONNECT")) {
-        no_reconnect = true;
-    }
-
-    tls_cafile = switch_channel_get_variable(channel, "STREAM_TLS_CA_FILE");
-    tls_keyfile = switch_channel_get_variable(channel, "STREAM_TLS_KEY_FILE");
-    tls_certfile = switch_channel_get_variable(channel, "STREAM_TLS_CERT_FILE");
-    openai_api_key = switch_channel_get_variable(channel, "STREAM_OPENAI_API_KEY");
-
-    if (switch_channel_var_true(channel, "STREAM_TLS_DISABLE_HOSTNAME_VALIDATION")) {
-        tls_disable_hostname_validation = true;
+        settings.suppress_log = true;
     }
     if (switch_channel_var_true(channel, "STREAM_DISABLE_AUDIOFILES")) {
+        settings.disable_audio_files = true;
+    }
+    if (settings.disable_audio_files) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Audio files will not be saved.\n");
-        disable_audiofiles = true;
     }
-
-    if (switch_channel_var_true(channel, "STREAM_RAW_AUDIO")) {
-        raw_audio_mode = true;
-        if (options->raw_audio) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
-                              "STREAM_RAW_AUDIO is deprecated and unnecessary when using uuid_raw_audio_stream. "
-                              "Remove the channel variable; raw audio mode is already enabled by the API.\n");
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
-                              "STREAM_RAW_AUDIO is deprecated and will be removed in the next major release. "
-                              "Use uuid_raw_audio_stream <uuid> start ... to enable raw audio mode.\n");
-        }
-    }
-
     if (raw_audio_mode) {
         const char *raw_audio_source = options->raw_audio ? "API" : "deprecated channel variable";
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
                           "Raw audio mode enabled via %s, bypassing JSON+base64 encoding.\n", raw_audio_source);
-    }
-
-    const char *heartBeat = switch_channel_get_variable(channel, "STREAM_HEART_BEAT");
-    if (heartBeat) {
-        char *endptr;
-        long value = strtol(heartBeat, &endptr, 10);
-        if (*endptr == '\0' && endptr != heartBeat && value > 0 && value <= MAX_HEARTBEAT_SECONDS) {
-            heart_beat = (int)value;
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
-                              "%s: STREAM_HEART_BEAT of %s is not between 1 and %d seconds. Ignoring.\n",
-                              switch_channel_get_name(channel), heartBeat, MAX_HEARTBEAT_SECONDS);
-        }
-    }
-
-    const char *buffer_size = switch_channel_get_variable(channel, "STREAM_BUFFER_SIZE");
-    if (buffer_size) {
-        char *endptr;
-        long bSize = strtol(buffer_size, &endptr, 10);
-        if (*endptr != '\0' || endptr == buffer_size || bSize < 20 || bSize > MAX_STREAM_BUFFER_MS || bSize % 20 != 0) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
-                              "%s: Buffer size of %s is not a multiple of 20ms between 20 and %d. Using default "
-                              "20ms.\n",
-                              switch_channel_get_name(channel), buffer_size, MAX_STREAM_BUFFER_MS);
-        } else {
-            rtp_packets = (int)(bSize / 20);
-        }
-    }
-
-    // Build the transport headers once; keep allocation failures inside the C++ boundary.
-    try {
-        const char *configured_extra = switch_channel_get_variable(channel, "STREAM_EXTRA_HEADERS");
-        if (configured_extra) {
-            std::unique_ptr<cJSON, decltype(&cJSON_Delete)> headers_json(cJSON_Parse(configured_extra), cJSON_Delete);
-            if (!headers_json || headers_json->type != cJSON_Object) {
-                switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
-                                  openai_api_key ? SWITCH_LOG_WARNING : SWITCH_LOG_ERROR,
-                                  "STREAM_EXTRA_HEADERS is not a valid JSON object, ignoring it.\n");
-            } else {
-                for (cJSON *header = headers_json->child; header; header = header->next) {
-                    if (header->type != cJSON_String || !header->valuestring || !header->string || !*header->string) {
-                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
-                                          "Skipping extra header with invalid name or non-string value\n");
-                        continue;
-                    }
-                    if (std::strpbrk(header->string, "\r\n") || std::strpbrk(header->valuestring, "\r\n")) {
-                        return stream_fail(error, "STREAM_EXTRA_HEADERS names and values must not contain CR or LF");
-                    }
-                    config.extra_headers[header->string] = header->valuestring;
-                }
-            }
-        }
-
-        if (openai_api_key) {
-            if (std::strpbrk(openai_api_key, "\r\n")) {
-                return stream_fail(error, "STREAM_OPENAI_API_KEY must not contain CR or LF");
-            }
-            // IXWebSocket compares header names case-insensitively; the API key takes precedence.
-            config.extra_headers["Authorization"] = "Bearer " + std::string(openai_api_key);
-        } else if (config.extra_headers.find("Authorization") == config.extra_headers.end()) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
-                              "STREAM_OPENAI_API_KEY is not set; no Authorization header configured.\n");
-        }
-    } catch (const std::exception& e) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "Failed to build WebSocket headers: %s\n", e.what());
-        return stream_fail(error, "Failed to build WebSocket headers");
     }
 
     auto *tech_pvt = static_cast<private_t *>(switch_core_session_alloc(session, sizeof(private_t)));
@@ -1508,31 +1769,22 @@ switch_status_t stream_session_init(switch_core_session_t *session, responseHand
                           samples_per_second);
     }
 
-    config.stream_name = options->name;
-    config.bug_name = options->bug_name;
-    config.send_audio = options->send_audio != SWITCH_FALSE;
-    config.receive_audio = options->receive_audio != SWITCH_FALSE;
-    config.websocket_uri = options->ws_uri;
-    config.capture_input_rate = samples_per_second;
-    config.capture_output_rate = options->send_rate;
-    config.playback_input_rate = options->playback_rate;
-    config.playback_output_rate = playback_target_rate;
-    config.channels = options->channels;
-    config.response_handler = responseHandler;
-    config.disable_per_message_deflate = deflate != 0;
-    config.heartbeat_seconds = heart_beat;
-    config.suppress_log = suppressLog;
-    config.capture_packet_count = rtp_packets;
-    config.disable_reconnect = no_reconnect;
-    config.tls_ca_file = tls_cafile;
-    config.tls_key_file = tls_keyfile;
-    config.tls_cert_file = tls_certfile;
-    config.disable_tls_hostname_validation = tls_disable_hostname_validation;
-    config.disable_audio_files = disable_audiofiles;
-    config.start_muted = options->start_muted != SWITCH_FALSE;
-    config.raw_audio_mode = raw_audio_mode;
+    params.stream_name = options->name;
+    params.bug_name = options->bug_name;
+    params.send_audio = options->send_audio != SWITCH_FALSE;
+    params.receive_audio = options->receive_audio != SWITCH_FALSE;
+    params.websocket_uri = options->ws_uri;
+    params.capture_input_rate = samples_per_second;
+    params.capture_output_rate = options->send_rate;
+    params.playback_input_rate = options->playback_rate;
+    params.playback_output_rate = playback_target_rate;
+    params.channels = options->channels;
+    params.response_handler = responseHandler;
+    params.settings = std::move(settings);
+    params.start_muted = options->start_muted != SWITCH_FALSE;
+    params.raw_audio_mode = raw_audio_mode;
 
-    if (stream_data_init(tech_pvt, session, config) != SWITCH_STATUS_SUCCESS) {
+    if (stream_data_init(tech_pvt, session, params) != SWITCH_STATUS_SUCCESS) {
         destroy_tech_pvt(tech_pvt);
         return SWITCH_STATUS_FALSE;
     }

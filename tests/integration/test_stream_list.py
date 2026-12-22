@@ -32,7 +32,7 @@ class StreamListTest(ModuleIntegrationBase):
                 "List accepts only an optional stream selector [stream=bot]",
             )
             missing_uuid = "00000000-0000-0000-0000-000000000000"
-            self.expect_module_errors(f"Error locating session {missing_uuid}")
+            self.expect_module_errors("Error locating session")
             self.assertEqual(
                 assert_error(self, f"{stream_api} {missing_uuid} list"),
                 "-ERR Channel not found",
@@ -122,8 +122,7 @@ class StreamListTest(ModuleIntegrationBase):
         path = "/gated-stream-list"
         RECONNECT_GATE.unlink(missing_ok=True)
         self.addCleanup(RECONNECT_GATE.unlink, missing_ok=True)
-        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_NO_RECONNECT false")
-        self.start_stream(f"{MOCK_URL}{path}", stream="observer", direction="send")
+        self.start_stream(f"{MOCK_URL}{path}", stream="observer", direction="send", config={"no_reconnect": False})
         self.assertTrue(wait_until(lambda: self.list_streams(stream="observer")[0]["connected"]))
         before = len(mock_events())
         try:

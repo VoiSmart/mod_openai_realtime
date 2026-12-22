@@ -113,16 +113,15 @@ This supports function calls, instruction updates, and other interactions with O
 
 ### Channel variables
 
-The following channel variables configure the WebSocket connection and module logging. Each stream snapshots them
-when it starts, including the values used on reconnect. To use different credentials or settings, set the variables
-before each start; changing them does not reconfigure existing streams. Serialize variable updates and starts in your
-controller when creating streams with different settings on the same channel.
+The following channel variables configure the default stream when it starts without `config=`. They are read only at
+start; later changes do not affect a running stream, even when it reconnects. Other streams use only
+`STREAM_SUPPRESS_LOG` and `STREAM_DISABLE_AUDIOFILES`; see [Stream configuration](#stream-configuration).
 
 | Variable                               | Description                                             | Default |
 | -------------------------------------- | ------------------------------------------------------- | ------- |
-| STREAM_MESSAGE_DEFLATE                 | accepted for compatibility; no effect, because per-message deflate is never negotiated | off     |
+| STREAM_MESSAGE_DEFLATE                 | no effect: messages are always sent uncompressed | off     |
 | STREAM_HEART_BEAT                      | number of seconds (1 to 3600), interval to send the heart beat | off     |
-| STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket payloads, URI details and final JSON in module logs; captured when the stream starts | off     |
+| STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket and `send_json` payloads in module logs | off     |
 | STREAM_BUFFER_SIZE                     | buffer duration in milliseconds, divisible by 20, max 1000 | 20      |
 | STREAM_EXTRA_HEADERS                   | JSON object for additional headers in string format; merged with the Authorization header when STREAM_OPENAI_API_KEY is set (Authorization takes precedence) | none    |
 | STREAM_NO_RECONNECT                    | true or 1, disables automatic WebSocket reconnection; after a close, an active stream drains queued playback before stopping, while a paused stream stops immediately | off     |
@@ -134,12 +133,8 @@ controller when creating streams with different settings on the same channel.
 | STREAM_OPENAI_API_KEY                  | OpenAI API key used for official OpenAI endpoints       | none    |
 | STREAM_RAW_AUDIO                       | true or 1, deprecated legacy raw-mode switch for `uuid_openai_audio_stream` | false   |
 
-- The module never offers per-message deflate, so messages are sent uncompressed and `STREAM_MESSAGE_DEFLATE`
-  has no effect. The variable is still accepted, so existing dialplans keep working.
 - `STREAM_HEART_BEAT` keeps otherwise idle connections active through intermediaries such as load balancers.
-- `STREAM_SUPPRESS_LOG=true` suppresses WebSocket payloads, URI details and final JSON in module logs without
-  suppressing events. An active stream keeps the value captured when it started; changing the channel variable takes
-  effect on the next stream.
+- `STREAM_SUPPRESS_LOG=true` suppresses WebSocket and `send_json` payloads in module logs without suppressing events.
 - `STREAM_BUFFER_SIZE` is the duration of each caller-audio chunk sent to the backend. It defaults to the 20 ms FreeSWITCH frame duration.
 - Authenticate official OpenAI endpoints with `STREAM_OPENAI_API_KEY` or an `Authorization` header in
   `STREAM_EXTRA_HEADERS`. Compatible backends may use their own headers or require no authentication.
@@ -161,6 +156,56 @@ controller when creating streams with different settings on the same channel.
   - `STREAM_TLS_DISABLE_HOSTNAME_VALIDATION` if `true`, disables the check of the hostname against the peer server certificate.
     It defaults to `false`, which enforces a hostname match.
 
+### Stream configuration
+
+`config=<base64json>` on `start` gives one stream its own connection settings, so streams on the same channel can use
+different backends and credentials. The value is the Base64 encoding of a JSON object; every key is optional:
+
+| Key | Type | Replaces | Default |
+| --- | --- | --- | --- |
+| `api_key` | non-empty string | `STREAM_OPENAI_API_KEY` | none |
+| `headers` | object of string values | `STREAM_EXTRA_HEADERS` | none |
+| `tls.ca_file` | non-empty string: a path, `SYSTEM` or `NONE` | `STREAM_TLS_CA_FILE` | `SYSTEM` |
+| `tls.cert_file` | non-empty string, required with `key_file` | `STREAM_TLS_CERT_FILE` | none |
+| `tls.key_file` | non-empty string, required with `cert_file` | `STREAM_TLS_KEY_FILE` | none |
+| `tls.disable_hostname_validation` | boolean | `STREAM_TLS_DISABLE_HOSTNAME_VALIDATION` | `false` |
+| `heart_beat` | integer seconds, 1 to 3600 | `STREAM_HEART_BEAT` | off |
+| `buffer_ms` | multiple of 20, from 20 to 1000 | `STREAM_BUFFER_SIZE` | `20` |
+| `no_reconnect` | boolean | `STREAM_NO_RECONNECT` | `false` |
+| `suppress_log` | boolean | `STREAM_SUPPRESS_LOG` | `false` |
+| `disable_audiofiles` | boolean | `STREAM_DISABLE_AUDIOFILES` | `false` |
+
+For example, encode the config on a single line (GNU `base64` wraps long output without `-w0`) and pass it to `start`:
+
+```bash
+CONFIG=$(printf '%s' '{"api_key": "sk-...", "no_reconnect": true}' | base64 -w0)
+fs_cli -x "uuid_openai_audio_stream <uuid> start wss://asr.example/realtime mono send stream=asr config=$CONFIG"
+```
+
+`api_key` sends `Authorization: Bearer <api_key>`. Use it or an `Authorization` entry in `headers`, not both.
+Header names are compared case-insensitively and must be unique. For a stream started with `config=`, only the API
+family selects raw audio mode: use `uuid_raw_audio_stream`. The deprecated `STREAM_RAW_AUDIO` is then ignored with a
+warning.
+
+Each stream reads its settings from one source. With `config=`, a missing key takes its default, never the channel
+variable, so credentials cannot reach another backend. Without it, `default` uses the channel variables and named
+streams use the defaults. `STREAM_SUPPRESS_LOG=true` and `STREAM_DISABLE_AUDIOFILES=true` on the channel
+still apply to every stream: a config can add these restrictions but not remove them. A named stream started without
+`config=` logs a warning naming the connection variables set on the channel that it ignores; `config=e30=` (`{}`)
+selects the defaults explicitly without the warning.
+
+The config is validated before the stream starts. Invalid Base64 or JSON, unknown or duplicate keys, wrong types, and
+CR or LF in the API key or headers return `-ERR Invalid start config: ...`. The error names a known key but never
+includes a value or an unknown key. `config=` must be lowercase and follow the command, without spaces or double
+quotes. Module logs never include the config, even when it is mistyped.
+
+Base64 protects the JSON from FreeSWITCH argument splitting; it is not encryption. Start streams that need
+credentials from ESL or a script, not from the dialplan: FreeSWITCH writes dialplan action data to its debug log and
+to the call flow of XML and JSON CDRs, including a `config=` value. Channel variables appear in channel events and
+CDRs too. Commands sent through the API are not in CDRs, but FreeSWITCH copies their arguments, including those of
+`uuid_setvar`, into its `API` event (`API-Command-Argument`), and those of `bgapi` also into `BACKGROUND_JOB`
+(`Job-Command-Arg`). Give event socket access only to clients allowed to read the credentials.
+
 ### Runtime Limits
 
 The module bounds JSON nesting, application-level peer processing and playback memory:
@@ -168,6 +213,8 @@ The module bounds JSON nesting, application-level peer processing and playback m
 - After IXWebSocket has assembled an inbound text or binary message, payloads larger than 8 MiB are dropped before JSON, Base64, or PCM processing. This does not bound WebSocket transport aggregation or decompression.
 - JSON nested deeper than 128 levels is rejected before parsing: backend messages are dropped, while `send_json` and final `stop` payloads return `-ERR` (stop still completes).
 - Decoded playback audio is queued up to 180 seconds. Audio that would exceed this capacity is dropped; overflow logging is re-enabled after the backlog falls below half capacity.
+- The number of streams per channel is not limited. Each start allocates buffers that are released only at hangup, so
+  prefer `pause` and `mute` to frequent restarts.
 - Debug WAV files accumulate until stream cleanup, with no per-stream disk limit. Set `STREAM_DISABLE_AUDIOFILES=true` to disable them.
 
 ## Raw Audio Mode
@@ -232,9 +279,8 @@ A compliant custom backend using raw audio mode must:
 
 ### Multiple streams on one channel
 
-Use `stream=<name>` to select an instance on the channel. Names contain 1–64 lowercase ASCII letters, digits,
-underscores or hyphens. Omitting the selector addresses `default`; `stream=default` is an explicit alias for the
-same instance. Names are shared by both API families and can be reused after the stream stops.
+Use `stream=<name>` to select a stream on the channel. Names contain 1–64 lowercase ASCII letters, digits,
+underscores or hyphens. Omitting the selector addresses `default`; `stream=default` is an explicit alias for it. Names are shared by both API families and can be reused after the stream stops.
 The `list` command is the exception: without a selector it lists all streams on the channel.
 
 The optional start argument `send`, `recv` or `both` selects the audio direction, from FreeSWITCH's perspective:
@@ -245,21 +291,21 @@ The optional start argument `send`, `recv` or `both` selects the audio direction
 | `recv` | Disabled | Yes |
 | `both` (default) | Yes | Yes |
 
-Choose one direction. JSON control messages and `send_json` remain available in every mode. Direction controls
-module-managed audio; `send_json` forwards any valid JSON, including manually supplied audio messages.
-Capture selection (`mono`, `mixed`, `stereo`) is independent of direction and is required for `send` and `both`.
-A `recv` start takes only an optional playback rate, with no capture parameters.
+Every direction still exchanges JSON control messages and accepts `send_json`, which forwards any valid JSON,
+including audio messages. `send` and `both` require a mix type (`mono`, `mixed` or `stereo`); `recv` rejects it and
+takes only an optional playback rate.
 
 A channel can have multiple `send` streams and **one playback-capable stream** (`recv` or `both`). Starting another
 playback-capable stream returns `-ERR`, including while the existing receiver is paused or muted. Stop it to release
 the playback slot. The module replaces channel playback frames; it does not mix multiple backend voices.
 
-For example, one voice bot plus independent transcription and analysis backends on the same leg:
+For example, one voice bot plus independent transcription and analysis backends on the same leg, each with its own
+[configuration](#stream-configuration):
 
 ```text
-uuid_openai_audio_stream <uuid> start wss://bot.example/realtime mono stream=bot
-uuid_openai_audio_stream <uuid> start wss://transcription.example/realtime mono send stream=transcription
-uuid_openai_audio_stream <uuid> start wss://analysis.example/realtime mixed send stream=analysis
+uuid_openai_audio_stream <uuid> start wss://bot.example/realtime mono stream=bot config=<bot-config>
+uuid_openai_audio_stream <uuid> start wss://transcription.example/realtime mono send stream=transcription config=<asr-config>
+uuid_openai_audio_stream <uuid> start wss://analysis.example/realtime mixed send stream=analysis config=<analysis-config>
 uuid_openai_audio_stream <uuid> pause stream=analysis
 uuid_openai_audio_stream <uuid> stop stream=transcription
 ```
@@ -271,20 +317,26 @@ uuid_openai_audio_stream <uuid> start wss://capture.example/realtime stereo 16k 
 uuid_openai_audio_stream <uuid> start wss://speech.example/realtime recv 24k stream=speaker
 ```
 
+Barge-in is per stream: to interrupt playback here, the speech backend must send
+`input_audio_buffer.speech_started` on its own connection. The same event from the capture backend has no effect on
+`speaker`.
+
 Every control command acts only on the selected stream. Pause and mute cannot enable a direction disabled at start;
 `mute all` and `unmute all` affect the stream's enabled directions. Explicitly muting or unmuting a disabled direction
-returns `-ERR`. Barge-in, reconnection and terminal close affect only that instance. Hangup closes all streams.
-Each instance uses its own WebSocket thread, capture buffers and playback state; resource use grows with stream count.
+returns `-ERR`. Barge-in, reconnection and terminal close affect only that stream. Hangup closes all streams.
+Each stream uses its own WebSocket thread, capture buffers and playback state; resource use grows with stream count.
 
 ### Commands
 
 The FreeSWITCH module exposes the following API commands:
 
 ```text
-uuid_openai_audio_stream <uuid> start <ws-uri> <mix-type> [<send-rate>] [<playback-rate>] [mute_user] [both] [stream=<name>]
+uuid_openai_audio_stream <uuid> start <ws-uri> <mix-type> [<send-rate>] [<playback-rate>] [mute_user] [both] [stream=<name>] [config=<base64json>]
+uuid_openai_audio_stream <uuid> start <ws-uri> <mix-type> [<send-rate>] [mute_user] send [stream=<name>] [config=<base64json>]
+uuid_openai_audio_stream <uuid> start <ws-uri> recv [<playback-rate>] [stream=<name>] [config=<base64json>]
 ```
-This is the default bidirectional form. For capture only, use `<mix-type> [<send-rate>] [mute_user] send`;
-for playback only, use `recv [<playback-rate>]`. Append `[stream=<name>]` to either form.
+The forms start a bidirectional, a capture-only and a playback-only stream. `config=` is described in
+[Stream configuration](#stream-configuration).
 
 Attaches a media bug and starts streaming PCM16 audio to the WebSocket server. The default send rate is 24 kHz, matching the OpenAI Realtime API requirement. If `send-rate` differs from the channel codec rate, audio is resampled. Passing `mute_user` delays caller audio until an explicit `unmute`.
 
@@ -310,15 +362,15 @@ Attaches a media bug and starts streaming PCM16 audio to the WebSocket server. T
 - Official OpenAI Realtime PCM uses `audio/pcm` at a fixed 24 kHz rate, so the module defaults both rates to `24k`; mono is recommended. Compatible backends using standard JSON events or raw audio can override either rate. Set `playback-rate` to the rate sent by the backend to avoid pitch or speed distortion from incorrect resampling.
 - See [Raw Audio Mode](#raw-audio-mode) for the backend contract, including required JSON control events such as `response.output_audio.done`.
 
-Playback is inserted before existing recorders so they capture the backend's audio too. Other audio modifiers
-that run after the module can mix with or replace its output, including `uuid_displace`.
+Playback runs before every other media bug on the channel, whatever the start order. Recorders therefore capture the
+backend's audio, while audio modifiers such as `uuid_displace` mix with it or replace it.
 
 ```text
-uuid_raw_audio_stream <uuid> start <ws-uri> <mix-type> [<send-rate>] [<playback-rate>] [mute_user] [both] [stream=<name>]
+uuid_raw_audio_stream <uuid> start <ws-uri> <mix-type> [<send-rate>] [<playback-rate>] [mute_user] [both] [stream=<name>] [config=<base64json>]
 ```
 Uses the same arguments as `uuid_openai_audio_stream ... start ...`, but forces raw PCM16 WebSocket audio framing without requiring the deprecated `STREAM_RAW_AUDIO=true` channel variable. This is the preferred entry point for compliant custom raw-audio backends.
 
-All lifecycle commands (`stop`, `pause`, `resume`, `mute`, `unmute`, and `send_json`) are available on both `uuid_openai_audio_stream` and `uuid_raw_audio_stream`, because `uuid_raw_audio_stream` only changes how `start` selects raw audio mode and does not create a separate control plane. For clarity and consistency, prefer controlling the stream through the same API family used for `start`.
+All lifecycle commands (`stop`, `pause`, `resume`, `mute`, `unmute`, `send_json`, and `list`) are available on both `uuid_openai_audio_stream` and `uuid_raw_audio_stream`, because `uuid_raw_audio_stream` only changes how `start` selects raw audio mode and does not create a separate control plane. For clarity and consistency, prefer controlling the stream through the same API family used for `start`.
 
 ```text
 uuid_openai_audio_stream <uuid> send_json <base64json> [stream=<name>]
@@ -332,7 +384,8 @@ uuid_openai_audio_stream <uuid> stop [<base64json>] [stream=<name>]
 ```
 Stops the stream. The optional payload follows the same validation rules as `send_json` and is sent before the
 WebSocket closes. An invalid final payload is not sent and makes the command return `-ERR`, but teardown still
-completes.
+completes. The name of an active stream in place of the payload is rejected without stopping anything: select it with
+`stream=<name>`.
 
 ```text
 uuid_openai_audio_stream <uuid> pause [stream=<name>]
@@ -347,7 +400,8 @@ Resumes audio streaming in both directions after a `pause`.
 ```text
 uuid_openai_audio_stream <uuid> mute [send | recv | all] [stream=<name>]
 ```
-Keeps the media bug alive while silencing the selected audio direction. Defaults to `send` (`user`) when omitted.
+Keeps the media bug alive while silencing the selected audio direction. Defaults to `send` (`user`) when omitted, so a
+`recv` stream needs an explicit `recv` or `all`.
 
 - `send` (alias `user`): block channel audio being sent to the backend.
 - `recv` (alias `openai`): block OpenAI playback from reaching the channel.
@@ -359,7 +413,7 @@ a block containing one second of silence if the WebSocket is connected.
 ```text
 uuid_openai_audio_stream <uuid> unmute [send | recv | all] [stream=<name>]
 ```
-Re-enables the selected audio direction after a corresponding `mute`. The legacy targets `user`, `openai` and `both` remain aliases for `send`, `recv` and `all` on both commands. Defaults to `send` (`user`) when omitted.
+Re-enables a muted direction, with the same targets and default as `mute`.
 
 ```text
 uuid_openai_audio_stream <uuid> list [stream=<name>]
@@ -379,11 +433,11 @@ The response is `+OK` followed by a JSON array, for example:
 `connected` reports whether the WebSocket is open. `paused`, `send_muted` and `recv_muted` report the stream's
 control state; a disabled direction always has its mute field set to `false`. Pause and mute do not change
 `direction` or release playback ownership. These values are a snapshot and may change immediately after the
-command. Array order is unspecified. Connection URIs, headers, credentials and payloads are not included.
+command. Array order is unspecified, and new fields may be added: ignore unknown ones. Connection URIs, headers, credentials and payloads are not included.
 
 ### Command responses
 
-Successful start and control commands retain the response `+OK Success`; `list` returns `+OK` followed by its JSON array.
+Successful commands return `+OK Success`; `list` returns `+OK` followed by its JSON array.
 Failures return one `-ERR` line with a reason and, once
 validated, the selected stream name. A playback conflict also identifies the stream that owns playback:
 
@@ -403,8 +457,8 @@ payload returns `Stream stopped; final message failed: ...`, while failure to se
 
 ## Events
 
-Every module event includes `Unique-ID` (channel UUID) and `Stream-Name` (instance name, including `default`).
-Filter by both when handling multiple streams on the same channel. Event bodies retain their existing format.
+Every module event includes `Unique-ID` (channel UUID) and `Stream-Name` (including `default`).
+Filter by both when handling multiple streams on the same channel.
 Named streams include their name in debug WAV filenames; each stream removes its own files on teardown.
 
 The module generates the following event types:
