@@ -469,8 +469,9 @@ Keeps the media bug alive while silencing the selected audio direction. Defaults
 - `recv` (alias `openai`): block OpenAI playback from reaching the channel.
 - `all` (alias `both`): mute every audio direction enabled for this stream; an error does not undo changes already applied.
 
-When `mute` changes caller audio from unmuted to muted, the module flushes buffered caller audio and sends
-a block containing one second of silence if the WebSocket is connected.
+When caller audio becomes muted, the module flushes buffered samples. For `realtime` and `realtime-beta`, it then
+sends one second of silence if the WebSocket is connected. For [GPT-Live](#gpt-live), it sends silence continuously
+while the session is open.
 
 ```text
 uuid_openai_audio_stream <uuid> unmute [send | recv | all] [stream=<name>]
