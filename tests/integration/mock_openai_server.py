@@ -16,7 +16,7 @@ from pathlib import Path
 from websockets.frames import Opcode
 from websockets.legacy.server import WebSocketServerProtocol, serve
 
-MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024  # Keep in sync with openai_audio_streamer_glue.cpp.
+MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024  # Keep in sync with audio_streamer.cpp.
 
 # TLS listeners started with --tls-dir. Every server certificate is issued by the generated CA:
 # one names localhost, the others a host the client never connects to.
