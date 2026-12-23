@@ -1,5 +1,6 @@
 """The selected protocol decides which backend events carry playback audio."""
 
+import json
 import time
 from pathlib import Path
 
@@ -65,15 +66,27 @@ class ProtocolTest(ModuleIntegrationBase):
 
 
 class LiveProtocolTest(ModuleIntegrationBase):
+    BUFFER_MS = 600
+
     def send(self, payload):
         assert_ok(self, f"uuid_openai_audio_stream {self.uuid} send_json {encode_json(payload)} stream=live")
 
-    def start_session(self, rate=24000):
+    def send_session_command(self, payload, expected_type):
         with FreeSwitchEventSocket(self.uuid) as socket:
-            session = {"model": "gpt-live-1.2", "audio": {"format": {"type": "audio/pcm", "rate": rate}}}
-            self.send({"type": "session.start", "session": session})
-            started = socket.wait_for(JSON_EVENT, predicate=lambda event: "session.started" in event.get("_body", ""))
-            self.assertIsNotNone(started, "session.started was not forwarded")
+            self.send(payload)
+            reply = socket.wait_for(
+                JSON_EVENT,
+                predicate=lambda event: event.get("Stream-Name") == "live"
+                and json.loads(event["_body"]).get("type") == expected_type,
+            )
+            self.assertIsNotNone(reply, f"{expected_type} was not forwarded")
+
+    def start_session(self, rate=24000):
+        session = {"model": "gpt-live-1.2", "audio": {"format": {"type": "audio/pcm", "rate": rate}}}
+        self.send_session_command({"type": "session.start", "session": session}, "session.started")
+
+    def close_session(self):
+        self.send_session_command({"type": "session.close"}, "session.closed")
 
     def start_live_stream(self, **options):
         self.start_stream(f"{MOCK_URL}/live", stream="live", config=LIVE_CONFIG, **options)
@@ -140,16 +153,52 @@ class LiveProtocolTest(ModuleIntegrationBase):
         self.start_read_tone()
         self.start_live_stream(start_muted=False)
         self.assert_caller_is_heard(self.event_start)
-        with FreeSwitchEventSocket(self.uuid) as socket:
-            self.send({"type": "session.close"})
-            closed = socket.wait_for(JSON_EVENT, predicate=lambda event: "session.closed" in event.get("_body", ""))
-            self.assertIsNotNone(closed, "session.closed was not forwarded")
+        self.close_session()
         time.sleep(0.1)  # Allow packets already in flight to arrive.
         before = len(mock_events())
         time.sleep(0.4)
         self.assertTrue(self.list_streams(stream="live")[0]["connected"])
         self.stop_stream(stream="live")
         self.assertEqual(self.received_audio(before), [], "capture continued after session.closed")
+
+    def first_buffered_packet(self):
+        before = len(mock_events())
+        self.start_session(rate=16000)
+        packet = wait_for_event(lambda e: e.get("event") == "audio-received" and e["path"] == "/live", before)
+        self.assertIsNotNone(packet, "no audio after session.started")
+        self.assertEqual(packet["size"], 16000 * self.BUFFER_MS // 1000 * PCM16_BYTES_PER_SAMPLE)
+        return packet
+
+    def close_session_with_buffered_audio(self):
+        tone = self.start_read_tone()
+        self.start_stream(
+            f"{MOCK_URL}/live",
+            stream="live",
+            start_muted=False,
+            send_rate="16k",
+            playback_rate="16k",
+            config={**LIVE_CONFIG, "buffer_ms": self.BUFFER_MS},
+        )
+        packet = self.first_buffered_packet()
+        self.assertGreater(packet["peak_amplitude"], AUDIBLE_SAMPLE_THRESHOLD)
+        time.sleep(0.18)  # Leave a partial packet of tone in the next aggregation window.
+        self.close_session()
+        return tone, packet["connection_number"]
+
+    def test_second_session_on_same_socket_discards_buffered_audio(self):
+        tone, connection = self.close_session_with_buffered_audio()
+        assert_ok(self, f"uuid_displace {self.uuid} stop {tone}")
+        time.sleep(0.2)  # Let the caller's tone drain before reopening the session.
+        packet = self.first_buffered_packet()
+        self.assertEqual(packet["connection_number"], connection)
+        self.assertLess(packet["peak_amplitude"], AUDIBLE_SAMPLE_THRESHOLD)
+        self.stop_stream(stream="live")
+
+    def test_stop_after_session_closed_does_not_flush_partial_packet(self):
+        self.close_session_with_buffered_audio()
+        before = len(mock_events())
+        self.stop_stream(stream="live")
+        self.assertEqual(self.received_audio(before), [], "stop flushed audio from the closed session")
 
     def test_live_16k_and_realtime_capture_are_independent(self):
         self.start_stream(MOCK_URL, stream="observer", direction="send", start_muted=False)
