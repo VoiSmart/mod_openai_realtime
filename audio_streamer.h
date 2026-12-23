@@ -16,6 +16,7 @@
 #include <ixwebsocket/IXWebSocket.h>
 #include <switch_json.h>
 
+#pragma GCC visibility push(hidden)
 namespace audio_stream {
 
 struct StreamParams;
@@ -114,5 +115,6 @@ class AudioStreamer {
 };
 
 } // namespace audio_stream
+#pragma GCC visibility pop
 
 #endif // AUDIO_STREAMER_H

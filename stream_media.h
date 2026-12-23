@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#pragma GCC visibility push(hidden)
 namespace audio_stream {
 
 // Persistent buffers for stream_frame to avoid per-frame heap allocations
@@ -46,5 +47,6 @@ bool reset_capture_resampler(private_t *tech_pvt);
 bool flush_capture_residue(private_t *tech_pvt);
 
 } // namespace audio_stream
+#pragma GCC visibility pop
 
 #endif // STREAM_MEDIA_H

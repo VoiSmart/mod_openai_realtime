@@ -7,6 +7,7 @@
 
 #include <speex/speex_resampler.h>
 
+#pragma GCC visibility push(hidden)
 namespace audio_stream {
 
 struct StreamParams;
@@ -36,5 +37,6 @@ class PlaybackDecoder {
 };
 
 } // namespace audio_stream
+#pragma GCC visibility pop
 
 #endif // PLAYBACK_DECODER_H

@@ -5,6 +5,7 @@
 #include <string>
 #include <unordered_set>
 
+#pragma GCC visibility push(hidden)
 namespace audio_stream {
 
 struct StreamParams;
@@ -30,5 +31,6 @@ class DebugAudioFiles {
 };
 
 } // namespace audio_stream
+#pragma GCC visibility pop
 
 #endif // DEBUG_AUDIO_H

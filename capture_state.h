@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 
+#pragma GCC visibility push(hidden)
 namespace audio_stream {
 
 // The WebSocket thread can suspend capture at any time. Only the media thread
@@ -50,5 +51,6 @@ class CaptureState {
 };
 
 } // namespace audio_stream
+#pragma GCC visibility pop
 
 #endif // CAPTURE_STATE_H

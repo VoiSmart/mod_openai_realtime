@@ -24,6 +24,7 @@ struct stream_config {
     ix::WebSocketHttpHeaders extra_headers;
 };
 
+#pragma GCC visibility push(hidden)
 namespace audio_stream {
 
 struct StreamParams {
@@ -49,5 +50,6 @@ switch_status_t resolve_stream_config(switch_core_session_t *session, const stre
                                       StreamParams& params, stream_error_t *error);
 
 } // namespace audio_stream
+#pragma GCC visibility pop
 
 #endif // STREAM_CONFIG_H
