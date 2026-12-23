@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import time
 import unittest
@@ -40,11 +41,29 @@ PLAYBACK_DRAIN_MARGIN_SECONDS = 0.4
 PLAYBACK_DURATION_TOLERANCE_SECONDS = 0.1
 FREESWITCH_LOG = Path(os.environ.get("FREESWITCH_RUNTIME_LOG", "/tmp/mod-openai-freeswitch.log"))
 ARTIFACT_DIR = Path(os.environ["TEST_ARTIFACT_DIR"]) if os.environ.get("TEST_ARTIFACT_DIR") else None
-MODULE_LOG_SOURCES = ("mod_openai_audio_stream.c:", "openai_audio_streamer_glue.cpp:")
+MODULE_LOG_SOURCES = {
+    source.name for source in Path(__file__).resolve().parents[2].iterdir() if source.suffix in {".c", ".cpp"}
+}
+# FreeSWITCH can truncate a long message before its newline. The next entry still
+# starts with a timestamp and severity, optionally preceded by the channel UUID.
+LOG_PREFIX = re.compile(r"(?:[0-9a-fA-F-]{36} )?\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ \d+\.\d+% (?=\[[A-Z]+\] )")
+LOG_HEADER = re.compile(r"^[^\[]*\[(?P<level>[A-Z]+)\]\s+(?:\S*/)?(?P<source>[^/:\s]+):\d+(?:\s|$)")
 MEDIA_BUG_NAME = "audio_stream"  # Keep in sync with MY_BUG_NAME in mod_openai_audio_stream.h.
 # Named streams ignore channel connection variables; this mirrors the channel defaults from setUp.
 NAMED_STREAM_CONFIG = {"api_key": "integration-test-key", "no_reconnect": True}
 SUITE_CONFIG = object()
+
+
+def is_module_log_line(line, level=None):
+    header = LOG_HEADER.match(line)
+    if not header or header["source"] not in MODULE_LOG_SOURCES:
+        return False
+    return level is None or header["level"] == level
+
+
+def module_log_entries(text, level=None):
+    lines = LOG_PREFIX.sub(r"\n\g<0>", text).splitlines()
+    return [line for line in lines if is_module_log_line(line, level)]
 
 
 def api(command, timeout=10):
@@ -211,14 +230,14 @@ class ModuleIntegrationBase(unittest.TestCase):
             "audible pre-reconnect capture reached the new connection",
         )
 
-    def module_log_lines(self):
+    def module_log_lines(self, level=None):
         with FREESWITCH_LOG.open("rb") as log:
             log.seek(self.freeswitch_log_start)
-            lines = log.read().decode("utf-8", errors="replace").splitlines()
-        return [line for line in lines if any(source in line for source in MODULE_LOG_SOURCES)]
+            text = log.read().decode("utf-8", errors="replace")
+        return module_log_entries(text, level)
 
     def assert_expected_module_errors(self):
-        unmatched = [line for line in self.module_log_lines() if "[ERR]" in line]
+        unmatched = self.module_log_lines(level="ERR")
         for fragment in self.expected_module_error_fragments:
             match = next((index for index, line in enumerate(unmatched) if fragment in line), None)
             if match is None:

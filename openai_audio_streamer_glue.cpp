@@ -1,4 +1,5 @@
 #include "openai_audio_streamer_glue.h"
+#include "stream_json.h"
 
 #include <algorithm>
 #include <atomic>
@@ -56,7 +57,6 @@ constexpr std::size_t MAX_PLAYBACK_QUEUE_SECONDS = 180;
 constexpr std::size_t CONTINUOUS_BACKLOG_TARGET_MS = 200;
 constexpr std::size_t CONTINUOUS_BACKLOG_SECONDS = 2;
 constexpr std::size_t CONTINUOUS_CHUNK_MS = 20;
-constexpr int MAX_JSON_DEPTH = 128;
 constexpr int MAX_STREAM_BUFFER_MS = 1000;
 constexpr int MAX_HEARTBEAT_SECONDS = 3600;
 constexpr std::size_t MEDIA_BUG_STEREO_BUFFER_BYTES = SWITCH_RECOMMENDED_BUFFER_SIZE * 2U;
@@ -713,10 +713,10 @@ class AudioStreamer {
     }
 
     switch_bool_t processMessage(switch_core_session_t *session, std::string& message) {
-        if (stream_protocol::json_depth_exceeded(message.c_str(), MAX_JSON_DEPTH)) {
+        if (stream_protocol::json_depth_exceeded(message.c_str(), audio_stream::MAX_JSON_DEPTH)) {
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                               "(%s) processMessage - dropping JSON nested deeper than %d levels\n", m_logId.c_str(),
-                              MAX_JSON_DEPTH);
+                              audio_stream::MAX_JSON_DEPTH);
             return SWITCH_TRUE; // handled: do not forward the untrusted payload
         }
 
@@ -1177,65 +1177,6 @@ bool find_session_context(switch_core_session_t *session, const char *bug_name, 
     return true;
 }
 
-// Decodes one complete JSON value from structurally valid Base64. Logs start with operation, name the
-// failed check and include payload text only when log_details allows it. The caller deletes the tree.
-cJSON *parse_base64_json(switch_core_session_t *session, const char *base64_input, std::string& decoded,
-                         const char *operation, bool log_details, stream_error_t *error) {
-    if (!base64_input || !*base64_input) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s failed: input is empty.\n",
-                          operation);
-        stream_fail(error, "JSON payload is empty");
-        return nullptr;
-    }
-    try {
-        decoded = base64_decode_strict(base64_input);
-    } catch (const std::exception& e) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s failed: base64 decode error: %s\n",
-                          operation, e.what());
-        stream_fail(error, "Invalid Base64 JSON payload");
-        return nullptr;
-    }
-    if (decoded.empty()) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s base64 decode failed.\n",
-                          operation);
-        stream_fail(error, "JSON payload is empty");
-        return nullptr;
-    }
-    if (decoded.find('\0') != std::string::npos) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "%s failed: decoded JSON contains a NUL byte.\n", operation);
-        stream_fail(error, "JSON payload contains a NUL byte");
-        return nullptr;
-    }
-    if (!stream_protocol::is_valid_utf8(decoded.c_str())) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "%s failed: decoded JSON contains invalid UTF-8.\n", operation);
-        stream_fail(error, "JSON payload is not valid UTF-8");
-        return nullptr;
-    }
-    if (stream_protocol::json_depth_exceeded(decoded.c_str(), MAX_JSON_DEPTH)) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                          "%s failed: JSON nested deeper than %d levels.\n", operation, MAX_JSON_DEPTH);
-        stream_fail(error, "JSON payload exceeds maximum nesting depth");
-        return nullptr;
-    }
-
-    const char *parse_end = decoded.c_str();
-    cJSON *json = cJSON_ParseWithOpts(decoded.c_str(), &parse_end, 1);
-    if (!json) {
-        if (log_details) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "%s failed: invalid JSON. Error near: %s\n", operation,
-                              parse_end ? parse_end : "unknown");
-        } else {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "%s failed: invalid JSON (details suppressed).\n", operation);
-        }
-        stream_fail(error, "Payload is not a complete JSON value");
-    }
-    return json;
-}
-
 // Start config errors name schema keys only: values and unknown keys may contain credentials.
 bool config_fail(stream_error_t *error, const char *detail) {
     if (error) {
@@ -1569,7 +1510,7 @@ switch_status_t stream_config_parse(switch_core_session_t *session, const char *
         // The decoded text carries credentials: never log it, whatever the suppression settings.
         std::string decoded;
         std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
-            parse_base64_json(session, encoded, decoded, "start config", false, nullptr), cJSON_Delete);
+            audio_stream::parse_base64_json(session, encoded, decoded, "start config", false, nullptr), cJSON_Delete);
         if (!root) {
             return stream_fail(error, "Invalid start config: not valid Base64-encoded JSON");
         }
@@ -1658,8 +1599,8 @@ switch_status_t stream_session_send_json(switch_core_session_t *session, const c
     }
 
     std::string decoded_str;
-    cJSON *json_obj = parse_base64_json(session, base64_input, decoded_str, "stream_session_send_json",
-                                        !streamer->suppress_log(), error);
+    cJSON *json_obj = audio_stream::parse_base64_json(session, base64_input, decoded_str, "stream_session_send_json",
+                                                      !streamer->suppress_log(), error);
     if (!json_obj) {
         return SWITCH_STATUS_FALSE;
     }
