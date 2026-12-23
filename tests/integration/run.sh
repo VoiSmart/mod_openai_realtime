@@ -25,7 +25,10 @@ start_freeswitch() {
             return 1
         fi
 
-        LD_PRELOAD="${asan_runtime}:${LIFECYCLE_PROBE_PATH}" \
+        # With ASan on Debian 12, libp11-kit can hang in freelocale at process exit.
+        # Load it directly after ASan only when FreeSWITCH already depends on it.
+        p11_kit=$(ldd "$(command -v freeswitch)" | awk '$1 == "libp11-kit.so.0" && $3 ~ /^\// { print $3 }')
+        LD_PRELOAD="${asan_runtime}${p11_kit:+:${p11_kit}}:${LIFECYCLE_PROBE_PATH}" \
             ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" \
             UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
             freeswitch -nonat -ncwait >"${freeswitch_log}" 2>&1
@@ -53,7 +56,7 @@ stop_freeswitch() {
     fi
 
     if [ "${module_loaded:-0}" = "1" ]; then
-        if ! unload_result=$(fs_cli -x "unload mod_openai_audio_stream" 2>&1); then
+        if ! unload_result=$(timeout -k 2 10 fs_cli -x "unload mod_openai_audio_stream" 2>&1); then
             echo "fs_cli failed while unloading mod_openai_audio_stream: ${unload_result}" >&2
             teardown_status=1
         fi
@@ -68,7 +71,8 @@ stop_freeswitch() {
         fi
     fi
 
-    if ! fs_cli -x "fsctl shutdown now" >/dev/null 2>&1; then
+    # Bound the CLI itself so even a stalled shutdown reaches the fallback and artifact collection.
+    if ! timeout -k 2 10 fs_cli -x "fsctl shutdown now" >/dev/null 2>&1; then
         echo "fs_cli failed while shutting down FreeSWITCH" >&2
         teardown_status=1
     fi
