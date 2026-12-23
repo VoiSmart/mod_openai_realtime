@@ -92,13 +92,14 @@ class LiveProtocolTest(ModuleIntegrationBase):
         self.start_stream(f"{MOCK_URL}/live", stream="live", config=LIVE_CONFIG, **options)
         self.start_session()
 
-    def play(self, tone_seconds, *, prefix_seconds=0, prefix_amplitude=20, single_delta=False):
+    def play(self, tone_seconds, *, prefix_seconds=0, prefix_amplitude=20, single_delta=False, partial_sample=False):
         payload = {
             "type": "integration.live_audio",
             "prefix_seconds": prefix_seconds,
             "prefix_amplitude": prefix_amplitude,
             "tone_seconds": tone_seconds,
             "single_delta": single_delta,
+            "partial_sample": partial_sample,
         }
         return self.trigger_response("live-audio-sent", payload, stream="live")
 
@@ -192,6 +193,21 @@ class LiveProtocolTest(ModuleIntegrationBase):
         packet = self.first_buffered_packet()
         self.assertEqual(packet["connection_number"], connection)
         self.assertLess(packet["peak_amplitude"], AUDIBLE_SAMPLE_THRESHOLD)
+        self.stop_stream(stream="live")
+
+    def test_second_session_on_same_socket_starts_on_a_sample_boundary(self):
+        self.start_live_stream()
+        self.play(tone_seconds=0.2, partial_sample=True)
+        wait_for_realtime_playback(0.2)
+        self.close_session()
+        self.start_session()
+        self.start_recording("live-second-session")
+        sent = self.play(tone_seconds=0.6)
+        wait_for_realtime_playback(0.6)
+        rate, samples = self.stop_recording()
+        # Misaligned samples stay audible, with the same duration and period: only the shape of the tone is lost.
+        tone = tone_durations(samples, rate, (sent["frequency"],))[sent["frequency"]]
+        self.assertAlmostEqual(tone, 0.6, delta=0.1)
         self.stop_stream(stream="live")
 
     def test_stop_after_session_closed_does_not_flush_partial_packet(self):

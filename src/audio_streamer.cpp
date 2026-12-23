@@ -462,6 +462,8 @@ switch_bool_t AudioStreamer::processMessage(switch_core_session_t *session, std:
             }
             break;
         case stream_protocol::JsonMessageType::SessionStarted:
+            // Audio already queued still plays, but the new session is a new PCM stream.
+            m_decoder.reset(m_logId.c_str());
             m_capture.session_started();
             break;
         case stream_protocol::JsonMessageType::SessionClosed:

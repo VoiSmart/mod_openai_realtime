@@ -353,6 +353,8 @@ class MockRealtimeServer:
         # A quiet prefix exercises silence detection. A loud one identifies old audio in the recording.
         audio = pcm16_tone(sample_rate, 700, payload["prefix_seconds"], amplitude=payload["prefix_amplitude"])
         audio += pcm16_tone(sample_rate, frequency, payload["tone_seconds"])
+        if payload["partial_sample"]:
+            audio += b"\x01"
         chunk_size = len(audio) if payload["single_delta"] else sample_rate // 10 * 2
         for offset in range(0, len(audio), chunk_size):
             await self.send_audio_delta(websocket, None, audio[offset : offset + chunk_size], "session.output_audio")
