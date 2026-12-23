@@ -272,6 +272,11 @@ class AudioStreamer {
         }
         try {
             webSocket.stop();
+            if (m_connected) {
+                // stop() can end the library thread before it reports the close.
+                handleConnectionClose({ix::WebSocketCloseConstants::kNormalClosureCode,
+                                       ix::WebSocketCloseConstants::kNormalClosureMessage, false});
+            }
         } catch (const std::exception& e) {
             switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%s) failed to stop WebSocket thread: %s\n",
                               m_logId.c_str(), e.what());
@@ -351,6 +356,7 @@ class AudioStreamer {
     }
 
     void handleConnectionOpen() {
+        m_connected = true;
         m_oversized_message_logged = false;
         m_unexpected_binary_logged = false;
         // A new connection starts a new PCM stream.
@@ -390,6 +396,7 @@ class AudioStreamer {
     }
 
     void handleConnectionClose(const ix::WebSocketCloseInfo& close) {
+        m_connected = false;
         cJSON *root = cJSON_CreateObject();
         if (root) {
             cJSON_AddStringToObject(root, "status", "disconnected");
@@ -870,6 +877,7 @@ class AudioStreamer {
     std::atomic<bool> m_send_failure_logged{false};   // rate-limits the dropped-audio warning to once per episode
     std::atomic<bool> m_capture_reset_pending{false}; // discard capture predating the next successful connection
     std::atomic<bool> m_started{false};
+    std::atomic<bool> m_connected{false};       // the connect event still needs its disconnect
     std::atomic<bool> m_session_started{false}; // the backend accepts audio on this connection
     bool m_raw_audio_mode = false;
     const stream_protocol::Protocol *m_protocol;

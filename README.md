@@ -426,7 +426,8 @@ uuid_openai_audio_stream <uuid> stop [<base64json>] [stream=<name>]
 Stops the stream. The optional payload follows the same validation rules as `send_json` and is sent before the
 WebSocket closes. An invalid final payload is not sent and makes the command return `-ERR`, but teardown still
 completes. The name of an active stream in place of the payload is rejected without stopping anything: select it with
-`stream=<name>`.
+`stream=<name>`. Backend replies to the final payload are not delivered: if you need them, use `send_json`, wait for the
+reply, and then `stop`.
 
 ```text
 uuid_openai_audio_stream <uuid> pause [stream=<name>]
