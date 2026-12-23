@@ -53,9 +53,9 @@ constexpr std::size_t FRAME_SIZE_8000 = 320;
 constexpr std::size_t MAX_AUDIO_CHUNK_SAMPLES = 16384;
 constexpr std::size_t MAX_PLAYBACK_QUEUE_SECONDS = 180;
 // Continuous audio arrives in real time, so whatever stays queued delays the rest of the call.
-constexpr uint32_t CONTINUOUS_BACKLOG_TARGET_MS = 200;
-constexpr uint32_t CONTINUOUS_BACKLOG_MAX_MS = 2000;
-constexpr int SILENCE_PEAK = 64;
+constexpr std::size_t CONTINUOUS_BACKLOG_TARGET_MS = 200;
+constexpr std::size_t CONTINUOUS_BACKLOG_MAX_MS = 2000;
+constexpr int SILENCE_PEAK = 64; // about -54 dBFS
 constexpr int MAX_JSON_DEPTH = 128;
 constexpr int MAX_STREAM_BUFFER_MS = 1000;
 constexpr int MAX_HEARTBEAT_SECONDS = 3600;
@@ -97,6 +97,10 @@ struct StreamBuffers {
     }
 };
 
+bool is_silence(const std::vector<int16_t>& audio) {
+    return std::all_of(audio.begin(), audio.end(), [](int sample) { return std::abs(sample) <= SILENCE_PEAK; });
+}
+
 class AudioStreamer {
   public:
     AudioStreamer(const char *session_id, const StreamParams& params, private_t *context)
@@ -112,7 +116,7 @@ class AudioStreamer {
         const stream_config& settings = params.settings;
         ix::SocketTLSOptions tlsOptions;
 
-        require_session_start();
+        reset_accepts_audio();
 
         webSocket.setUrl(params.websocket_uri);
 
@@ -187,8 +191,8 @@ class AudioStreamer {
     }
 
     bool sendAudio(const uint8_t *buffer, size_t len) {
-        if (!m_session_started) {
-            return true; // too early for this backend: live audio is not worth delaying
+        if (!m_accepts_audio) {
+            return true; // the backend rejects audio before its session starts, and later it would be stale
         }
         const bool sent = m_raw_audio_mode ? writeBinary(buffer, len) : writeAudioDelta(buffer, len);
         if (!sent) {
@@ -458,7 +462,7 @@ class AudioStreamer {
         }
 
         if (event == CONNECTION_DROPPED) {
-            require_session_start();
+            reset_accepts_audio();
             // Any aggregated capture residue belongs to the dropped connection: have the
             // media thread discard it instead of mixing it with audio sent after a reconnect.
             request_capture_reset();
@@ -739,7 +743,7 @@ class AudioStreamer {
                 }
                 break;
             case stream_protocol::JsonMessageType::SessionStarted:
-                m_session_started = true;
+                m_accepts_audio = true;
                 break;
             case stream_protocol::JsonMessageType::SpeechStarted:
                 if (m_context->receive_audio) {
@@ -773,25 +777,25 @@ class AudioStreamer {
         return status;
     }
 
-    void require_session_start() {
-        m_session_started = m_protocol->session_started == nullptr;
+    void reset_accepts_audio() {
+        m_accepts_audio = m_protocol->session_started == nullptr;
     }
 
-    // Sheds the backlog of a continuous stream: first by skipping silence, which loses no speech, then by
-    // dropping what is queued when nothing plays it. Returns false if audio should not be queued.
-    bool admit_continuous_audio(const std::vector<int16_t>& audio) {
-        const uint64_t backlog_ms = uint64_t{1000} * m_playback_queue.queued_samples() / m_playback_output_rate;
-        if (backlog_ms > CONTINUOUS_BACKLOG_MAX_MS) {
-            m_playback_queue.clear();
-            return true;
-        }
-        return backlog_ms <= CONTINUOUS_BACKLOG_TARGET_MS ||
-               std::any_of(audio.begin(), audio.end(), [](int sample) { return std::abs(sample) > SILENCE_PEAK; });
+    std::size_t playback_backlog_ms() {
+        return m_playback_queue.queued_samples() * 1000 / m_playback_output_rate;
     }
 
     void push_audio_queue(std::vector<int16_t> audio_data) {
-        if (m_protocol->continuous_audio && !admit_continuous_audio(audio_data)) {
-            return;
+        if (m_protocol->continuous_audio) {
+            if (switch_atomic_read(&m_context->audio_paused)) {
+                return; // stale by the time the stream resumes
+            }
+            std::vector<int16_t> oldest;
+            while (playback_backlog_ms() > CONTINUOUS_BACKLOG_MAX_MS && m_playback_queue.pop(oldest)) {
+            }
+            if (playback_backlog_ms() > CONTINUOUS_BACKLOG_TARGET_MS && is_silence(audio_data)) {
+                return;
+            }
         }
         const auto result = m_playback_queue.push(std::move(audio_data));
         if (result == audio_stream::PlaybackQueue::PushResult::OverflowStarted) {
@@ -877,8 +881,8 @@ class AudioStreamer {
     std::atomic<bool> m_send_failure_logged{false};   // rate-limits the dropped-audio warning to once per episode
     std::atomic<bool> m_capture_reset_pending{false}; // discard capture predating the next successful connection
     std::atomic<bool> m_started{false};
-    std::atomic<bool> m_connected{false};       // the connect event still needs its disconnect
-    std::atomic<bool> m_session_started{false}; // the backend accepts audio on this connection
+    std::atomic<bool> m_connected{false};     // the connect event still needs its disconnect
+    std::atomic<bool> m_accepts_audio{false}; // the backend accepts audio on this connection
     bool m_raw_audio_mode = false;
     const stream_protocol::Protocol *m_protocol;
     private_t *m_context = nullptr;      // owner context; valid until the WebSocket thread has been joined
@@ -1733,10 +1737,12 @@ switch_status_t stream_session_set_user_mute(switch_core_session_t *session, con
             status = stream_fail(error, "User audio muted; failed to reset the capture resampler");
         }
 
-        AudioStreamer *streamer = audio_streamer(tech_pvt);
         if (tech_pvt->mute_sends_silence) {
-            // stream_frame keeps sending, with silence in place of the caller.
-        } else if (streamer && streamer->isConnected()) {
+            return status; // stream_frame keeps sending, with silence in place of the caller
+        }
+
+        AudioStreamer *streamer = audio_streamer(tech_pvt);
+        if (streamer && streamer->isConnected()) {
             const size_t channels = tech_pvt->channels > 0 ? static_cast<size_t>(tech_pvt->channels) : 1;
             // Official OpenAI Realtime uses 24 kHz; compatible backends may configure another rate.
             const size_t sample_rate = tech_pvt->sampling > 0 ? static_cast<size_t>(tech_pvt->sampling) : size_t{24000};
@@ -1819,8 +1825,12 @@ switch_status_t stream_session_init(switch_core_session_t *session, responseHand
         return stream_fail(error, "Failed to read connection settings");
     }
 
-    if (settings.protocol == &stream_protocol::LIVE && (raw_audio_mode || options->channels != 1)) {
-        return stream_fail(error, "The live protocol requires JSON audio and a single channel");
+    if (settings.protocol == &stream_protocol::LIVE) {
+        const int rate = options->send_audio ? options->send_rate : options->playback_rate;
+        const bool one_rate = !options->receive_audio || options->playback_rate == rate;
+        if (raw_audio_mode || options->channels != 1 || !one_rate || (rate != 16000 && rate != 24000)) {
+            return stream_fail(error, "The live protocol requires single-channel JSON audio, all at 16k or all at 24k");
+        }
     }
 
     // Channel privacy restrictions apply to every stream: combining them can only hide more.

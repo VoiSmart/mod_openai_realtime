@@ -740,6 +740,7 @@ class ModuleIntegrationTest(ModuleIntegrationBase):
                 expected_authorization = f"Bearer {api_key}" if api_key else "Bearer must-be-replaced"
                 self.assertEqual(connected["authorization_headers"], [expected_authorization])
                 self.assertEqual(connected["integration_headers"], [value])
+                self.assertIsNotNone(connected["origin"])
 
         self.assertFalse(any("STREAM_OPENAI_API_KEY is not set" in line for line in self.module_log_lines()))
 

@@ -16,7 +16,7 @@ enum class JsonMessageType : std::uint8_t {
     Unhandled,
 };
 
-// What differs between backends. The module handles every other event alike.
+// Event names and audio flow of a backend API. The module handles every other event alike.
 struct Protocol {
     const char *name;
     const char *input_audio; // client event that carries channel audio

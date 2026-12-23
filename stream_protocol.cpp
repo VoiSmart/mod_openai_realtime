@@ -7,14 +7,30 @@
 namespace stream_protocol {
 
 const Protocol REALTIME = {
-    "realtime", "input_audio_buffer.append", "response.output_audio.delta", "response.output_audio.done", nullptr,
-    false,
+    /*name=*/"realtime",
+    /*input_audio=*/"input_audio_buffer.append",
+    /*audio_delta=*/"response.output_audio.delta",
+    /*audio_done=*/"response.output_audio.done",
+    /*session_started=*/nullptr,
+    /*continuous_audio=*/false,
 };
+
 const Protocol REALTIME_BETA = {
-    "realtime-beta", "input_audio_buffer.append", "response.audio.delta", "response.audio.done", nullptr, false,
+    /*name=*/"realtime-beta",
+    /*input_audio=*/"input_audio_buffer.append",
+    /*audio_delta=*/"response.audio.delta",
+    /*audio_done=*/"response.audio.done",
+    /*session_started=*/nullptr,
+    /*continuous_audio=*/false,
 };
+
 const Protocol LIVE = {
-    "live", "session.input_audio.append", "session.output_audio.delta", nullptr, "session.started", true,
+    /*name=*/"live",
+    /*input_audio=*/"session.input_audio.append",
+    /*audio_delta=*/"session.output_audio.delta",
+    /*audio_done=*/nullptr,
+    /*session_started=*/"session.started",
+    /*continuous_audio=*/true,
 };
 
 namespace {

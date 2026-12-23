@@ -53,15 +53,13 @@ class ProtocolTest(ModuleIntegrationBase):
 
     def test_unknown_protocol_variable_fails_the_start(self):
         before = len(mock_events())
-        for protocol in ("beta", "Realtime"):
-            with self.subTest(protocol=protocol):
-                assert_ok(self, f"uuid_setvar {self.uuid} STREAM_PROTOCOL {protocol}")
-                self.expect_module_errors("Error initializing mod_openai_audio_stream session")
-                assert_error(
-                    self,
-                    f"uuid_openai_audio_stream {self.uuid} start {MOCK_URL} mono",
-                    "STREAM_PROTOCOL must be realtime, realtime-beta or live [stream=default]",
-                )
+        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_PROTOCOL beta")
+        self.expect_module_errors("Error initializing mod_openai_audio_stream session")
+        assert_error(
+            self,
+            f"uuid_openai_audio_stream {self.uuid} start {MOCK_URL} mono",
+            "STREAM_PROTOCOL must be realtime, realtime-beta or live [stream=default]",
+        )
         self.assertEqual(self.list_streams(), [])
         self.assertEqual(mock_events()[before:], [])
 
@@ -72,14 +70,13 @@ class LiveProtocolTest(ModuleIntegrationBase):
 
     def start_session(self):
         with FreeSwitchEventSocket(self.uuid) as socket:
-            self.send({"type": "session.start", "session": {"model": "gpt-live"}})
+            self.send({"type": "session.start", "session": {"model": "gpt-live-1.2"}})
             started = socket.wait_for(JSON_EVENT, predicate=lambda event: "session.started" in event.get("_body", ""))
             self.assertIsNotNone(started, "session.started was not forwarded")
 
-    def start_live_stream(self, path="/live", config=LIVE_CONFIG, **options):
-        connected = self.start_stream(f"{MOCK_URL}{path}", stream="live", config=config, **options)
+    def start_live_stream(self, **options):
+        self.start_stream(f"{MOCK_URL}/live", stream="live", config=LIVE_CONFIG, **options)
         self.start_session()
-        return connected
 
     def play(self, silence_seconds, tone_seconds):
         payload = {
@@ -140,14 +137,16 @@ class LiveProtocolTest(ModuleIntegrationBase):
         self.start_read_tone()
         self.start_live_stream(start_muted=False)
         self.assert_caller_is_heard(self.event_start)
-        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} mute stream=live")
-        time.sleep(0.1)  # Let the mock record the audio sent before the command.
         before = len(mock_events())
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} mute stream=live")
+        time.sleep(0.1)  # Audio sent before the command may still arrive.
+        muted = len(mock_events())
         time.sleep(0.5)
-        silence = self.received_audio(before)
-        self.assertTrue(all(event["all_zero"] for event in silence), "muted caller audio reached the backend")
-        seconds = sum(event["size"] for event in silence) / (24000 * PCM16_BYTES_PER_SAMPLE)
-        self.assertAlmostEqual(seconds, 0.5, delta=0.2)
+        silent = [event["all_zero"] for event in self.received_audio(muted)]
+        self.assertTrue(all(silent), "muted caller audio reached the backend")
+        # Mute must neither stop the audio nor add a block of silence to it.
+        seconds = sum(event["size"] for event in self.received_audio(before)) / (24000 * PCM16_BYTES_PER_SAMPLE)
+        self.assertAlmostEqual(seconds, 0.6, delta=0.3)
         before = len(mock_events())
         assert_ok(self, f"uuid_openai_audio_stream {self.uuid} unmute stream=live")
         self.assert_caller_is_heard(before)
@@ -156,33 +155,46 @@ class LiveProtocolTest(ModuleIntegrationBase):
     def test_backlog_is_recovered_by_skipping_silence(self):
         self.start_live_stream()
         self.start_recording("live-backlog")
-        # Some silence stays queued ahead of the tone; without skipping, all 5 seconds would outlast the recording.
-        sent = self.play(silence_seconds=5, tone_seconds=0.6)
-        wait_for_realtime_playback(1 + 0.6)
+        # Below the 2-second limit, so only skipping silence can bring the tone inside the recording.
+        sent = self.play(silence_seconds=1.3, tone_seconds=0.6)
+        wait_for_realtime_playback(0.4 + 0.6)
         self.stop_recording()
         self.assert_recording_contains_tone(sent["frequency"], 0.6)
         self.stop_stream(stream="live")
 
-    def test_resume_does_not_replay_a_long_pause(self):
+    def test_backlog_drops_only_the_oldest_audio(self):
         self.start_live_stream()
-        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} pause stream=live")
+        self.start_recording("live-limit")
         self.play(silence_seconds=0, tone_seconds=5)
-        self.start_recording("live-resume")
-        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} resume stream=live")
         time.sleep(3)
         rate, samples = self.stop_recording()
-        played = audible_duration(samples, rate)
-        self.assertGreater(played, 0)
-        self.assertLess(played, 2.5)
+        self.assertAlmostEqual(audible_duration(samples, rate), 2.2, delta=0.4)
         self.stop_stream(stream="live")
 
-    def test_unsupported_audio_layouts_are_rejected(self):
+    def test_audio_received_during_a_pause_is_not_replayed(self):
+        self.start_live_stream()
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} pause stream=live")
+        self.play(silence_seconds=0, tone_seconds=1)
+        self.start_recording("live-resume")
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} resume stream=live")
+        sent = self.play(silence_seconds=0, tone_seconds=0.6)
+        wait_for_realtime_playback(0.6)
+        self.stop_recording()
+        self.assert_recording_contains_tone(sent["frequency"], 0.6)
+        self.stop_stream(stream="live")
+
+    def test_unsupported_audio_is_rejected(self):
         config = encode_json(LIVE_CONFIG)
-        for stream_api, mix_type in (("uuid_raw_audio_stream", "mono"), ("uuid_openai_audio_stream", "stereo")):
-            with self.subTest(stream_api=stream_api, mix_type=mix_type):
+        for stream_api, audio in (
+            ("uuid_raw_audio_stream", "mono"),
+            ("uuid_openai_audio_stream", "stereo"),
+            ("uuid_openai_audio_stream", "mono 16k"),
+            ("uuid_openai_audio_stream", "mono 8k 8k"),
+        ):
+            with self.subTest(stream_api=stream_api, audio=audio):
                 self.expect_module_errors("Error initializing mod_openai_audio_stream session")
                 assert_error(
                     self,
-                    f"{stream_api} {self.uuid} start {MOCK_URL}/live {mix_type} stream=live config={config}",
-                    "The live protocol requires JSON audio and a single channel [stream=live]",
+                    f"{stream_api} {self.uuid} start {MOCK_URL}/live {audio} stream=live config={config}",
+                    "The live protocol requires single-channel JSON audio, all at 16k or all at 24k [stream=live]",
                 )

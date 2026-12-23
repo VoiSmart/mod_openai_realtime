@@ -5,7 +5,7 @@
 ![Code-Checks](https://github.com/VoiSmart/mod_openai_realtime/actions/workflows/code-checks.yml/badge.svg?branch=main)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat)](LICENSE)
 
-**mod_openai_realtime** streams PCM16 audio between a FreeSWITCH channel and one or more OpenAI Realtime or compatible WebSocket endpoints.
+**mod_openai_realtime** streams PCM16 audio between a FreeSWITCH channel and one or more OpenAI Realtime, GPT-Live or compatible WebSocket endpoints.
 
 > [!WARNING]
 > This is a standalone fork of `mod_audio_stream`, not affiliated with the original project.
@@ -218,8 +218,8 @@ The protocol tells the module which backend API it is talking to:
 | `live` | `session.input_audio.append` | `session.output_audio.delta` | none |
 
 `realtime` is the current OpenAI Realtime API. `realtime-beta` has the names used before its general availability:
-OpenAI no longer serves them, but some compatible backends do. `live` is [GPT-Live](#gpt-live). Elsewhere this document
-describes `realtime`.
+OpenAI no longer serves them, but some compatible backends do. The rest of this document uses the `realtime` event
+names; [GPT-Live](#gpt-live) lists what works differently there.
 
 The module does not translate messages: JSON events and `send_json` keep the names and session format of the backend.
 It does not add the `OpenAI-Beta` header either; set it with the other headers if a backend requires it. An unknown
@@ -227,27 +227,43 @@ protocol makes `start` return `-ERR`.
 
 #### GPT-Live
 
-Connect to `wss://api.openai.com/v1/live/sessions` with the `live` protocol and `both`. The client must open the session,
-again after every reconnection:
+Select the protocol in the stream config, or with `STREAM_PROTOCOL` for the default stream:
+
+```bash
+CONFIG=$(printf '%s' '{"protocol": "live", "api_key": "sk-...", "no_reconnect": true}' | base64 -w0)
+fs_cli -x "uuid_openai_audio_stream <uuid> start wss://api.openai.com/v1/live/sessions mono config=$CONFIG"
+```
+
+The client opens the session:
 
 1. Wait for `mod_openai_audio_stream::connect`.
-2. Send `session.start` with `send_json`. Its audio format must match the rates given to `start`: PCM at 24 kHz, the
-   default of both, or 16 kHz.
+2. Send `session.start`. The model goes here, not in the URI:
+
+   ```bash
+   START=$(printf '%s' '{"type": "session.start", "session": {"model": "gpt-live-1.2", "audio": {"format": {"type": "audio/pcm", "rate": 24000}}}}' | base64 -w0)
+   fs_cli -x "uuid_openai_audio_stream <uuid> send_json $START"
+   ```
+
+   The format applies to both directions. For `"rate": 16000`, start the stream with `mono 16k 16k`.
 3. Channel audio starts flowing when the backend answers `session.started`; earlier audio is discarded.
 
-To close it, `pause` the stream so that no more audio is sent, send `session.close`, wait for the `session.closed` JSON
-event with the final usage, and then `stop`.
+To close it, send `session.close`, wait for the `session.closed` JSON event with the final usage, and `stop` the stream.
+A couple of seconds later the backend drops the connection, which also ends a stream with `no_reconnect`.
+
+The example disables reconnection because every connection needs a new session, with its own history and cost. A client
+that allows it must send `session.start` after each `connect`, but not when it has seen `session.closed`.
 
 GPT-Live audio is continuous in both directions, silence included, which changes some behavior:
 
-- While `send` is muted the module keeps sending audio, as silence.
+- While `send` is muted the module keeps sending audio, as silence. `pause` sends nothing, and GPT-Live expects
+  continuous input: use `mute` while the session is open.
 - The backend stops speaking by itself when interrupted, so there is no barge-in event to handle.
 - `openai_speech_start` and `openai_speech_stop` are not emitted, because GPT-Live does not mark the end of its speech.
-  Use its transcript events instead.
-- Queued backend audio would delay the rest of the call. Above 200 ms the module skips silence, and above 2 seconds, for
-  example during a `pause`, it drops what is queued.
+  Its transcript events do not follow playback timing.
+- Queued backend audio would delay the rest of the call. Above 200 ms the module skips silence, and above 2 seconds it
+  drops the oldest audio. Audio received during a `pause` is dropped.
 - Debug audio files and `play` events are disabled.
-- Raw audio mode and `stereo` are rejected.
+- Raw audio mode and `stereo` are rejected, and so are rates other than 16k or 24k or different in the two directions.
 
 ### Runtime Limits
 

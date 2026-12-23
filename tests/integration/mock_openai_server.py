@@ -346,7 +346,8 @@ class MockRealtimeServer:
         """Send silence and then a tone faster than real time, without an end-of-speech event."""
         sample_rate = 24000
         frequency = 1000
-        audio = bytes(int(sample_rate * silence_seconds) * 2) + pcm16_tone(sample_rate, frequency, tone_seconds)
+        audio = pcm16_tone(sample_rate, frequency, silence_seconds, amplitude=20)  # Real silence is not all zeros.
+        audio += pcm16_tone(sample_rate, frequency, tone_seconds)
         chunk_size = sample_rate // 10 * 2
         for offset in range(0, len(audio), chunk_size):
             delta = base64.b64encode(audio[offset : offset + chunk_size]).decode("ascii")
