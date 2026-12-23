@@ -3,7 +3,7 @@
 import time
 from pathlib import Path
 
-from audio import AUDIBLE_SAMPLE_THRESHOLD, PCM16_BYTES_PER_SAMPLE, audible_duration
+from audio import AUDIBLE_SAMPLE_THRESHOLD, PCM16_BYTES_PER_SAMPLE, tone_durations
 from esl import JSON_EVENT, PLAY_EVENT, SPEECH_START_EVENT, SPEECH_STOP_EVENT, FreeSwitchEventSocket
 from test_module import (
     MOCK_URL,
@@ -68,9 +68,10 @@ class LiveProtocolTest(ModuleIntegrationBase):
     def send(self, payload):
         assert_ok(self, f"uuid_openai_audio_stream {self.uuid} send_json {encode_json(payload)} stream=live")
 
-    def start_session(self):
+    def start_session(self, rate=24000):
         with FreeSwitchEventSocket(self.uuid) as socket:
-            self.send({"type": "session.start", "session": {"model": "gpt-live-1.2"}})
+            session = {"model": "gpt-live-1.2", "audio": {"format": {"type": "audio/pcm", "rate": rate}}}
+            self.send({"type": "session.start", "session": session})
             started = socket.wait_for(JSON_EVENT, predicate=lambda event: "session.started" in event.get("_body", ""))
             self.assertIsNotNone(started, "session.started was not forwarded")
 
@@ -78,11 +79,13 @@ class LiveProtocolTest(ModuleIntegrationBase):
         self.start_stream(f"{MOCK_URL}/live", stream="live", config=LIVE_CONFIG, **options)
         self.start_session()
 
-    def play(self, silence_seconds, tone_seconds):
+    def play(self, tone_seconds, *, prefix_seconds=0, prefix_amplitude=20, single_delta=False):
         payload = {
             "type": "integration.live_audio",
-            "silence_seconds": silence_seconds,
+            "prefix_seconds": prefix_seconds,
+            "prefix_amplitude": prefix_amplitude,
             "tone_seconds": tone_seconds,
+            "single_delta": single_delta,
         }
         return self.trigger_response("live-audio-sent", payload, stream="live")
 
@@ -118,12 +121,66 @@ class LiveProtocolTest(ModuleIntegrationBase):
         self.assert_caller_is_heard(connected_at)
         self.stop_stream(stream="live")
 
+    def test_pre_session_audio_is_discarded_before_aggregation(self):
+        tone = self.start_read_tone()
+        config = {**LIVE_CONFIG, "buffer_ms": 1000}
+        self.start_stream(f"{MOCK_URL}/live", stream="live", start_muted=False, config=config)
+        # End the tone before session.start, within the first aggregation window.
+        time.sleep(0.35)
+        assert_ok(self, f"uuid_displace {self.uuid} stop {tone}")
+        time.sleep(0.2)
+        self.start_session()
+        first = wait_for_event(lambda event: event.get("event") == "audio-received", self.event_start)
+        self.assertIsNotNone(first)
+        self.assertEqual(first["size"], 24000 * PCM16_BYTES_PER_SAMPLE)
+        self.assertLess(first["peak_amplitude"], AUDIBLE_SAMPLE_THRESHOLD)
+        self.stop_stream(stream="live")
+
+    def test_session_closed_stops_capture_while_socket_is_open(self):
+        self.start_read_tone()
+        self.start_live_stream(start_muted=False)
+        self.assert_caller_is_heard(self.event_start)
+        with FreeSwitchEventSocket(self.uuid) as socket:
+            self.send({"type": "session.close"})
+            closed = socket.wait_for(JSON_EVENT, predicate=lambda event: "session.closed" in event.get("_body", ""))
+            self.assertIsNotNone(closed, "session.closed was not forwarded")
+        time.sleep(0.1)  # Allow packets already in flight to arrive.
+        before = len(mock_events())
+        time.sleep(0.4)
+        self.assertTrue(self.list_streams(stream="live")[0]["connected"])
+        self.stop_stream(stream="live")
+        self.assertEqual(self.received_audio(before), [], "capture continued after session.closed")
+
+    def test_live_16k_and_realtime_capture_are_independent(self):
+        self.start_stream(MOCK_URL, stream="observer", direction="send", start_muted=False)
+        self.start_stream(
+            f"{MOCK_URL}/live",
+            stream="live",
+            config=LIVE_CONFIG,
+            send_rate="16k",
+            playback_rate="16k",
+            start_muted=False,
+        )
+        before = len(mock_events())
+        self.start_session(rate=16000)
+        for path, rate in (("/", 24000), ("/live", 16000)):
+            packet = wait_for_event(lambda e: e.get("event") == "audio-received" and e["path"] == path, before)
+            self.assertIsNotNone(packet, path)
+            self.assertEqual(packet["size"], rate // 50 * PCM16_BYTES_PER_SAMPLE)
+        self.start_recording("live-16k")
+        sent = self.play(tone_seconds=0.6)
+        wait_for_realtime_playback(0.6)
+        self.stop_recording()
+        self.assert_recording_contains_tone(sent["frequency"], 0.6)
+        self.stop_stream(stream="live")
+        self.stop_stream(stream="observer")
+
     def test_playback_has_no_speaking_events_or_debug_files(self):
         assert_ok(self, f"uuid_setvar {self.uuid} STREAM_DISABLE_AUDIOFILES false")
         self.start_live_stream()
         with FreeSwitchEventSocket(self.uuid) as socket:
             self.start_recording("live-playback")
-            sent = self.play(silence_seconds=0, tone_seconds=0.6)
+            sent = self.play(tone_seconds=0.6)
             wait_for_realtime_playback(0.6)
             self.stop_recording()
             self.assertEqual(list(Path(api("global_getvar temp_dir")).glob(f"{self.uuid}_*.tmp.wav")), [])
@@ -156,7 +213,7 @@ class LiveProtocolTest(ModuleIntegrationBase):
         self.start_live_stream()
         self.start_recording("live-backlog")
         # Below the 2-second limit, so only skipping silence can bring the tone inside the recording.
-        sent = self.play(silence_seconds=1.3, tone_seconds=0.6)
+        sent = self.play(prefix_seconds=1.3, tone_seconds=0.6)
         wait_for_realtime_playback(0.4 + 0.6)
         self.stop_recording()
         self.assert_recording_contains_tone(sent["frequency"], 0.6)
@@ -164,20 +221,26 @@ class LiveProtocolTest(ModuleIntegrationBase):
 
     def test_backlog_drops_only_the_oldest_audio(self):
         self.start_live_stream()
-        self.start_recording("live-limit")
-        self.play(silence_seconds=0, tone_seconds=5)
-        time.sleep(3)
-        rate, samples = self.stop_recording()
-        self.assertAlmostEqual(audible_duration(samples, rate), 2.2, delta=0.4)
+        for single_delta in (False, True):
+            with self.subTest(single_delta=single_delta):
+                self.start_recording(f"live-limit-{single_delta}")
+                self.play(prefix_seconds=3, prefix_amplitude=12000, tone_seconds=0, single_delta=single_delta)
+                time.sleep(0.1)  # Let playback start: what it takes from the queue can no longer be dropped.
+                self.play(tone_seconds=2, single_delta=single_delta)
+                time.sleep(3)
+                rate, samples = self.stop_recording()
+                durations = tone_durations(samples, rate, (700, 1000))
+                self.assertLess(durations[700], 0.5)
+                self.assertAlmostEqual(durations[1000], 2.0, delta=0.1)
         self.stop_stream(stream="live")
 
     def test_audio_received_during_a_pause_is_not_replayed(self):
         self.start_live_stream()
         assert_ok(self, f"uuid_openai_audio_stream {self.uuid} pause stream=live")
-        self.play(silence_seconds=0, tone_seconds=1)
+        self.play(tone_seconds=1)
         self.start_recording("live-resume")
         assert_ok(self, f"uuid_openai_audio_stream {self.uuid} resume stream=live")
-        sent = self.play(silence_seconds=0, tone_seconds=0.6)
+        sent = self.play(tone_seconds=0.6)
         wait_for_realtime_playback(0.6)
         self.stop_recording()
         self.assert_recording_contains_tone(sent["frequency"], 0.6)

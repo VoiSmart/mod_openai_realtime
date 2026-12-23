@@ -12,6 +12,7 @@ const Protocol REALTIME = {
     /*audio_delta=*/"response.output_audio.delta",
     /*audio_done=*/"response.output_audio.done",
     /*session_started=*/nullptr,
+    /*session_closed=*/nullptr,
     /*continuous_audio=*/false,
 };
 
@@ -21,6 +22,7 @@ const Protocol REALTIME_BETA = {
     /*audio_delta=*/"response.audio.delta",
     /*audio_done=*/"response.audio.done",
     /*session_started=*/nullptr,
+    /*session_closed=*/nullptr,
     /*continuous_audio=*/false,
 };
 
@@ -30,6 +32,7 @@ const Protocol LIVE = {
     /*audio_delta=*/"session.output_audio.delta",
     /*audio_done=*/nullptr,
     /*session_started=*/"session.started",
+    /*session_closed=*/"session.closed",
     /*continuous_audio=*/true,
 };
 
@@ -59,6 +62,9 @@ JsonMessageType classify_json_message(const Protocol& protocol, const char *type
     }
     if (is_event(type, protocol.session_started)) {
         return JsonMessageType::SessionStarted;
+    }
+    if (is_event(type, protocol.session_closed)) {
+        return JsonMessageType::SessionClosed;
     }
     if (is_event(type, "input_audio_buffer.speech_started")) {
         return JsonMessageType::SpeechStarted;

@@ -183,6 +183,7 @@ class MockRealtimeServer:
             # Exercise the startup ordering: the peer is allowed to send a message as soon as
             # the WebSocket opens, before the first caller audio frame reaches the module.
             live = path.startswith("/live")
+            live_rate = 24000
             if not live:
                 await websocket.send(json.dumps({"type": "session.updated", "session": {"id": "mock-session"}}))
 
@@ -252,9 +253,13 @@ class MockRealtimeServer:
                     )
 
                 if message_type == "session.start":
+                    live_rate = payload["session"].get("audio", {}).get("format", {}).get("rate", 24000)
                     await websocket.send(json.dumps({"type": "session.started", "session": payload.get("session", {})}))
+                elif message_type == "session.close":
+                    # The WebSocket can outlive the session.
+                    await websocket.send(json.dumps({"type": "session.closed"}))
                 elif message_type == "integration.live_audio":
-                    await self.send_live_audio(websocket, payload["silence_seconds"], payload["tone_seconds"])
+                    await self.send_live_audio(websocket, live_rate, payload)
                 elif message_type == "session.update":
                     await websocket.send(json.dumps({"type": "session.updated", "session": payload.get("session", {})}))
                 elif message_type == "response.create":
@@ -342,16 +347,15 @@ class MockRealtimeServer:
             duration_seconds=duration_seconds,
         )
 
-    async def send_live_audio(self, websocket, silence_seconds, tone_seconds):
-        """Send silence and then a tone faster than real time, without an end-of-speech event."""
-        sample_rate = 24000
+    async def send_live_audio(self, websocket, sample_rate, payload):
+        """Send a burst of continuous PCM without an end-of-speech event."""
         frequency = 1000
-        audio = pcm16_tone(sample_rate, frequency, silence_seconds, amplitude=20)  # Real silence is not all zeros.
-        audio += pcm16_tone(sample_rate, frequency, tone_seconds)
-        chunk_size = sample_rate // 10 * 2
+        # A quiet prefix exercises silence detection. A loud one identifies old audio in the recording.
+        audio = pcm16_tone(sample_rate, 700, payload["prefix_seconds"], amplitude=payload["prefix_amplitude"])
+        audio += pcm16_tone(sample_rate, frequency, payload["tone_seconds"])
+        chunk_size = len(audio) if payload["single_delta"] else sample_rate // 10 * 2
         for offset in range(0, len(audio), chunk_size):
-            delta = base64.b64encode(audio[offset : offset + chunk_size]).decode("ascii")
-            await websocket.send(json.dumps({"type": "session.output_audio.delta", "delta": delta}))
+            await self.send_audio_delta(websocket, None, audio[offset : offset + chunk_size], "session.output_audio")
         await self.record("live-audio-sent", frequency=frequency)
 
     async def send_error_response(self, websocket, request):

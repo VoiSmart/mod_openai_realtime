@@ -245,10 +245,12 @@ The client opens the session:
    ```
 
    The format applies to both directions. For `"rate": 16000`, start the stream with `mono 16k 16k`.
-3. Channel audio starts flowing when the backend answers `session.started`; earlier audio is discarded.
+3. Channel audio starts flowing after the backend answers `session.started`. Earlier audio is discarded, including
+   any partial packet buffered for `buffer_ms`.
 
 To close it, send `session.close`, wait for the `session.closed` JSON event with the final usage, and `stop` the stream.
-A couple of seconds later the backend drops the connection, which also ends a stream with `no_reconnect`.
+On `session.closed` the module stops sending channel audio even if the WebSocket stays open. It forwards the event
+to the client. A later WebSocket disconnect also ends a stream with `no_reconnect`.
 
 The example disables reconnection because every connection needs a new session, with its own history and cost. A client
 that allows it must send `session.start` after each `connect`, but not when it has seen `session.closed`.
@@ -260,8 +262,8 @@ GPT-Live audio is continuous in both directions, silence included, which changes
 - The backend stops speaking by itself when interrupted, so there is no barge-in event to handle.
 - `openai_speech_start` and `openai_speech_stop` are not emitted, because GPT-Live does not mark the end of its speech.
   Its transcript events do not follow playback timing.
-- Queued backend audio would delay the rest of the call. Above 200 ms the module skips silence, and above 2 seconds it
-  drops the oldest audio. Audio received during a `pause` is dropped.
+- The playback queue keeps at most the latest 2 seconds of audio, even when a single delta is longer. Silent deltas
+  only fill the queue up to 200 ms. Audio received during a `pause` is dropped.
 - Debug audio files and `play` events are disabled.
 - Raw audio mode and `stereo` are rejected, and so are rates other than 16k or 24k or different in the two directions.
 
@@ -271,7 +273,9 @@ The module bounds JSON nesting, application-level peer processing and playback m
 
 - After IXWebSocket has assembled an inbound text or binary message, payloads larger than 8 MiB are dropped before JSON, Base64, or PCM processing. This does not bound WebSocket transport aggregation or decompression.
 - JSON nested deeper than 128 levels is rejected before parsing: backend messages are dropped, while `send_json` and final `stop` payloads return `-ERR` (stop still completes).
-- Decoded playback audio is queued up to 180 seconds. Audio that would exceed this capacity is dropped; overflow logging is re-enabled after the backlog falls below half capacity.
+- Realtime and Realtime Beta queue up to 180 seconds of decoded playback audio. Incoming audio that would exceed
+  this capacity is dropped. Overflow logging resumes after the backlog falls below half capacity.
+  [GPT-Live](#gpt-live) uses the shorter queue described above.
 - The number of streams per channel is not limited. Each start allocates buffers that are released only at hangup, so
   prefer `pause` and `mute` to frequent restarts.
 - Debug WAV files accumulate until stream cleanup, with no per-stream disk limit. Set `STREAM_DISABLE_AUDIOFILES=true` to disable them.

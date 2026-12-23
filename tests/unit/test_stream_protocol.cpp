@@ -41,7 +41,10 @@ void test_audio_events_belong_to_one_protocol() {
     CHECK(classify_json_message(LIVE, "session.output_audio.delta") == JsonMessageType::AudioDelta);
     CHECK(classify_json_message(LIVE, "response.output_audio.done") == JsonMessageType::Unhandled);
     CHECK(classify_json_message(LIVE, "session.started") == JsonMessageType::SessionStarted);
+    CHECK(classify_json_message(LIVE, "session.closed") == JsonMessageType::SessionClosed);
     CHECK(classify_json_message(REALTIME, "session.started") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(REALTIME, "session.closed") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(REALTIME_BETA, "session.closed") == JsonMessageType::Unhandled);
 }
 
 void test_protocol_lookup_is_exact() {

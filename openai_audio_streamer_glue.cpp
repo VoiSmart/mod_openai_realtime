@@ -54,8 +54,8 @@ constexpr std::size_t MAX_AUDIO_CHUNK_SAMPLES = 16384;
 constexpr std::size_t MAX_PLAYBACK_QUEUE_SECONDS = 180;
 // Continuous audio arrives in real time, so whatever stays queued delays the rest of the call.
 constexpr std::size_t CONTINUOUS_BACKLOG_TARGET_MS = 200;
-constexpr std::size_t CONTINUOUS_BACKLOG_MAX_MS = 2000;
-constexpr int SILENCE_PEAK = 64; // about -54 dBFS
+constexpr std::size_t CONTINUOUS_BACKLOG_SECONDS = 2;
+constexpr std::size_t CONTINUOUS_CHUNK_MS = 20;
 constexpr int MAX_JSON_DEPTH = 128;
 constexpr int MAX_STREAM_BUFFER_MS = 1000;
 constexpr int MAX_HEARTBEAT_SECONDS = 3600;
@@ -97,18 +97,23 @@ struct StreamBuffers {
     }
 };
 
-bool is_silence(const std::vector<int16_t>& audio) {
-    return std::all_of(audio.begin(), audio.end(), [](int sample) { return std::abs(sample) <= SILENCE_PEAK; });
-}
-
 class AudioStreamer {
+    // The WebSocket thread can suspend capture at any time. Only the media thread can
+    // transition from ResetPending to Ready, while holding the capture mutex.
+    enum class CaptureState : uint8_t { WaitingForSession, ResetPending, Ready };
+
   public:
     AudioStreamer(const char *session_id, const StreamParams& params, private_t *context)
         : m_sessionId(session_id), m_streamName(params.stream_name), m_logId(m_sessionId + "/" + m_streamName),
           m_notify(params.response_handler), m_suppress_log(params.settings.suppress_log), m_playFile(0),
           m_playback_input_rate(params.playback_input_rate), m_playback_output_rate(params.playback_output_rate),
-          m_playback_queue(static_cast<std::size_t>(params.playback_output_rate) * MAX_PLAYBACK_QUEUE_SECONDS,
-                           MAX_AUDIO_CHUNK_SAMPLES),
+          // Keep the write thread from moving a large continuous delta into the playback
+          // buffer in one pop, beyond the reach of the queue's backlog limit.
+          m_playback_queue(
+              m_playback_output_rate * (params.settings.protocol->continuous_audio ? CONTINUOUS_BACKLOG_SECONDS
+                                                                                   : MAX_PLAYBACK_QUEUE_SECONDS),
+              params.settings.protocol->continuous_audio ? m_playback_output_rate * CONTINUOUS_CHUNK_MS / 1000
+                                                         : MAX_AUDIO_CHUNK_SAMPLES),
           // A file per message is only useful for bounded responses.
           m_disable_audiofiles(params.settings.disable_audio_files || params.settings.protocol->continuous_audio),
           m_raw_audio_mode(params.raw_audio_mode), m_protocol(params.settings.protocol), m_context(context) {
@@ -116,7 +121,9 @@ class AudioStreamer {
         const stream_config& settings = params.settings;
         ix::SocketTLSOptions tlsOptions;
 
-        reset_accepts_audio();
+        if (m_protocol->session_started) {
+            m_capture_state = CaptureState::WaitingForSession;
+        }
 
         webSocket.setUrl(params.websocket_uri);
 
@@ -191,8 +198,10 @@ class AudioStreamer {
     }
 
     bool sendAudio(const uint8_t *buffer, size_t len) {
-        if (!m_accepts_audio) {
-            return true; // the backend rejects audio before its session starts, and later it would be stale
+        // A session can close during capture. Realtime mute may still send synthetic
+        // silence while the media thread has a reconnect reset pending.
+        if (m_protocol->session_started && !capture_ready()) {
+            return true;
         }
         const bool sent = m_raw_audio_mode ? writeBinary(buffer, len) : writeAudioDelta(buffer, len);
         if (!sent) {
@@ -214,13 +223,14 @@ class AudioStreamer {
         return webSocket.sendUtf8Text(ix::IXWebSocketSendData(text, strlen(text))).success;
     }
 
-    bool capture_reset_pending() const {
-        return m_capture_reset_pending.load(std::memory_order_acquire);
+    bool capture_ready() const {
+        return m_capture_state == CaptureState::Ready;
     }
 
-    // Returns true once per pending reset request; media (stream_frame) thread only.
+    // Do not reopen a session that closed while the media thread was checking its state.
     bool consume_capture_reset() {
-        return m_capture_reset_pending.exchange(false, std::memory_order_acq_rel);
+        auto expected = CaptureState::ResetPending;
+        return m_capture_state.compare_exchange_strong(expected, CaptureState::Ready);
     }
 
     // Returns true once per pending clear request; media (write_frame) thread only
@@ -458,17 +468,14 @@ class AudioStreamer {
         }
 
         if (event == CONNECTION_DROPPED) {
-            reset_accepts_audio();
-            // Any aggregated capture residue belongs to the dropped connection: have the
-            // media thread discard it instead of mixing it with audio sent after a reconnect.
-            request_capture_reset();
+            reset_capture();
             if (!webSocket.isAutomaticReconnectionEnabled()) {
                 // No more audio can arrive: let write_frame drain the tail, then tear down.
                 m_response_audio_done = true;
                 request_media_bug_close(m_context->receive_audio ? STREAM_CLOSE_DRAINING : STREAM_CLOSE_READY);
             }
         } else if (event == CONNECT_ERROR) {
-            request_capture_reset();
+            reset_capture();
             if (!webSocket.isAutomaticReconnectionEnabled()) {
                 request_media_bug_close(STREAM_CLOSE_READY);
             }
@@ -736,7 +743,10 @@ class AudioStreamer {
                 }
                 break;
             case stream_protocol::JsonMessageType::SessionStarted:
-                m_accepts_audio = true;
+                m_capture_state = CaptureState::ResetPending;
+                break;
+            case stream_protocol::JsonMessageType::SessionClosed:
+                m_capture_state = CaptureState::WaitingForSession;
                 break;
             case stream_protocol::JsonMessageType::SpeechStarted:
                 if (m_context->receive_audio) {
@@ -770,25 +780,17 @@ class AudioStreamer {
         return status;
     }
 
-    void reset_accepts_audio() {
-        m_accepts_audio = m_protocol->session_started == nullptr;
-    }
-
-    std::size_t playback_backlog_ms() {
-        return m_playback_queue.queued_samples() * 1000 / m_playback_output_rate;
+    void reset_capture() {
+        m_capture_state = m_protocol->session_started ? CaptureState::WaitingForSession : CaptureState::ResetPending;
     }
 
     void push_audio_queue(std::vector<int16_t> audio_data) {
         if (m_protocol->continuous_audio) {
-            if (switch_atomic_read(&m_context->audio_paused)) {
-                return; // stale by the time the stream resumes
+            if (!switch_atomic_read(&m_context->audio_paused)) {
+                m_playback_queue.push_continuous(std::move(audio_data),
+                                                 m_playback_output_rate * CONTINUOUS_BACKLOG_TARGET_MS / 1000);
             }
-            std::vector<int16_t> oldest;
-            while (playback_backlog_ms() > CONTINUOUS_BACKLOG_MAX_MS && m_playback_queue.pop(oldest)) {
-            }
-            if (playback_backlog_ms() > CONTINUOUS_BACKLOG_TARGET_MS && is_silence(audio_data)) {
-                return;
-            }
+            return;
         }
         const auto result = m_playback_queue.push(std::move(audio_data));
         if (result == audio_stream::PlaybackQueue::PushResult::OverflowStarted) {
@@ -849,9 +851,6 @@ class AudioStreamer {
         m_playback_clear_gen.fetch_add(1, std::memory_order_release);
     }
 
-    void request_capture_reset() {
-        m_capture_reset_pending.store(true, std::memory_order_release);
-    }
     std::string m_sessionId;
     std::string m_streamName;
     std::string m_logId;
@@ -870,11 +869,10 @@ class AudioStreamer {
     bool m_disable_audiofiles = false;
     bool m_openai_speaking = false; // media (write_frame) thread only
     std::atomic<bool> m_response_audio_done{false};
-    std::atomic<bool> m_send_failure_logged{false};   // rate-limits the dropped-audio warning to once per episode
-    std::atomic<bool> m_capture_reset_pending{false}; // discard capture predating the next successful connection
+    std::atomic<bool> m_send_failure_logged{false}; // rate-limits the dropped-audio warning to once per episode
+    std::atomic<CaptureState> m_capture_state{CaptureState::Ready};
     std::atomic<bool> m_started{false};
-    std::atomic<bool> m_connected{false};     // the connect event still needs its disconnect
-    std::atomic<bool> m_accepts_audio{false}; // the backend accepts audio on this connection
+    std::atomic<bool> m_connected{false}; // the connect event still needs its disconnect
     bool m_raw_audio_mode = false;
     const stream_protocol::Protocol *m_protocol;
     private_t *m_context = nullptr;      // owner context; valid until the WebSocket thread has been joined
@@ -1075,8 +1073,8 @@ bool capture_is_stopped(private_t *tech_pvt) {
 
 // Observe the reset without consuming it: only stream_frame can also flush the media-bug source.
 // Callers are serialized by tech_pvt->mutex.
-bool discard_capture_residue_on_pending_reset(private_t *tech_pvt, AudioStreamer *streamer) {
-    if (streamer && streamer->capture_reset_pending()) {
+bool discard_stale_capture(private_t *tech_pvt, AudioStreamer *streamer) {
+    if (streamer && !streamer->capture_ready()) {
         if (tech_pvt->sbuffer) {
             switch_buffer_zero(tech_pvt->sbuffer);
         }
@@ -1099,14 +1097,14 @@ bool reset_capture_resampler(private_t *tech_pvt) {
 }
 
 // Send any residual aggregated capture audio, then clear the aggregator.
-// Returns true when a connection reset discarded the residue. Caller must hold tech_pvt->mutex.
+// Returns true if the connection or session no longer accepts it. Caller must hold tech_pvt->mutex.
 bool flush_capture_residue(private_t *tech_pvt) {
     if (!tech_pvt->send_audio) {
         return false;
     }
     StreamRuntime *runtime = stream_runtime(tech_pvt);
     AudioStreamer *streamer = runtime ? runtime->streamer() : nullptr;
-    if (discard_capture_residue_on_pending_reset(tech_pvt, streamer)) {
+    if (discard_stale_capture(tech_pvt, streamer)) {
         return true;
     }
     if (!tech_pvt->sbuffer) {
@@ -1937,15 +1935,15 @@ switch_bool_t stream_frame(switch_media_bug_t *bug) {
         return SWITCH_TRUE;
     }
 
-    // Drop every layer that can retain capture from the previous connection.
-    if (streamer->consume_capture_reset()) {
-        if (tech_pvt->sbuffer) {
-            switch_buffer_zero(tech_pvt->sbuffer);
-        }
+    // Keep draining the source while waiting. The first READ after session.started
+    // also discards any pre-session samples retained by the aggregator and resampler.
+    if (discard_stale_capture(tech_pvt, streamer)) {
         switch_core_media_bug_flush(bug);
-        reset_capture_resampler(tech_pvt);
-        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
-                          "(%s) discarded stale capture state after WebSocket reconnect\n", tech_pvt->sessionId);
+        if (streamer->consume_capture_reset()) {
+            reset_capture_resampler(tech_pvt);
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
+                              "(%s) discarded stale capture before starting audio\n", tech_pvt->sessionId);
+        }
         switch_mutex_unlock(tech_pvt->mutex);
         return SWITCH_TRUE;
     }
@@ -1953,7 +1951,7 @@ switch_bool_t stream_frame(switch_media_bug_t *bug) {
     StreamBuffers& buffers = runtime->buffers();
 
     auto send_or_buffer_audio = [tech_pvt, streamer](const uint8_t *data, size_t length) {
-        if (discard_capture_residue_on_pending_reset(tech_pvt, streamer)) {
+        if (discard_stale_capture(tech_pvt, streamer)) {
             return false;
         }
 

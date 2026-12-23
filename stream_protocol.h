@@ -9,6 +9,7 @@ namespace stream_protocol {
 enum class JsonMessageType : std::uint8_t {
     Error,
     SessionStarted,
+    SessionClosed,
     SpeechStarted,
     SpeechStopped,
     AudioDelta,
@@ -23,6 +24,7 @@ struct Protocol {
     const char *audio_delta;
     const char *audio_done;      // nullptr if the backend does not mark the end of its speech
     const char *session_started; // no audio may be sent before this event; nullptr if it may
+    const char *session_closed;  // stop capture even if the socket stays open
     bool continuous_audio;       // audio flows in real time in both directions, silence included
 };
 
