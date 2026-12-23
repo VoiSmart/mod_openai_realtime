@@ -6,11 +6,27 @@
 
 namespace stream_protocol {
 
-const Protocol REALTIME = {"realtime", "response.output_audio.delta", "response.output_audio.done"};
-const Protocol REALTIME_BETA = {"realtime-beta", "response.audio.delta", "response.audio.done"};
+const Protocol REALTIME = {
+    "realtime", "input_audio_buffer.append", "response.output_audio.delta", "response.output_audio.done", nullptr,
+    false,
+};
+const Protocol REALTIME_BETA = {
+    "realtime-beta", "input_audio_buffer.append", "response.audio.delta", "response.audio.done", nullptr, false,
+};
+const Protocol LIVE = {
+    "live", "session.input_audio.append", "session.output_audio.delta", nullptr, "session.started", true,
+};
+
+namespace {
+
+bool is_event(const char *type, const char *name) {
+    return name && std::strcmp(type, name) == 0;
+}
+
+} // namespace
 
 const Protocol *find_protocol(const char *name) {
-    for (const Protocol *protocol : {&REALTIME, &REALTIME_BETA}) {
+    for (const Protocol *protocol : {&REALTIME, &REALTIME_BETA, &LIVE}) {
         if (std::strcmp(name, protocol->name) == 0) {
             return protocol;
         }
@@ -25,16 +41,19 @@ JsonMessageType classify_json_message(const Protocol& protocol, const char *type
     if (std::strstr(type, "error")) {
         return JsonMessageType::Error;
     }
-    if (std::strcmp(type, "input_audio_buffer.speech_started") == 0) {
+    if (is_event(type, protocol.session_started)) {
+        return JsonMessageType::SessionStarted;
+    }
+    if (is_event(type, "input_audio_buffer.speech_started")) {
         return JsonMessageType::SpeechStarted;
     }
-    if (std::strcmp(type, "input_audio_buffer.speech_stopped") == 0) {
+    if (is_event(type, "input_audio_buffer.speech_stopped")) {
         return JsonMessageType::SpeechStopped;
     }
-    if (std::strcmp(type, protocol.audio_delta) == 0) {
+    if (is_event(type, protocol.audio_delta)) {
         return JsonMessageType::AudioDelta;
     }
-    if (std::strcmp(type, protocol.audio_done) == 0) {
+    if (is_event(type, protocol.audio_done)) {
         return JsonMessageType::AudioDone;
     }
     return JsonMessageType::Unhandled;

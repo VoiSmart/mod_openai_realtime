@@ -119,7 +119,7 @@ start; later changes do not affect a running stream, even when it reconnects. Ot
 
 | Variable                               | Description                                             | Default |
 | -------------------------------------- | ------------------------------------------------------- | ------- |
-| STREAM_PROTOCOL                        | `realtime` or `realtime-beta`; see [Protocols](#protocols) | realtime |
+| STREAM_PROTOCOL                        | `realtime`, `realtime-beta` or `live`; see [Protocols](#protocols) | realtime |
 | STREAM_MESSAGE_DEFLATE                 | no effect: messages are always sent uncompressed        | off     |
 | STREAM_HEART_BEAT                      | number of seconds (1 to 3600), interval to send the heart beat | off     |
 | STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket and `send_json` payloads in module logs, not in events | off     |
@@ -163,7 +163,7 @@ different backends and credentials. The value is the Base64 encoding of a JSON o
 
 | Key | Type | Replaces | Default |
 | --- | --- | --- | --- |
-| `protocol` | `realtime` or `realtime-beta` | `STREAM_PROTOCOL` | `realtime` |
+| `protocol` | `realtime`, `realtime-beta` or `live` | `STREAM_PROTOCOL` | `realtime` |
 | `api_key` | non-empty string | `STREAM_OPENAI_API_KEY` | none |
 | `headers` | object of string values | `STREAM_EXTRA_HEADERS` | none |
 | `tls.ca_file` | non-empty string: a path, `SYSTEM` or `NONE` | `STREAM_TLS_CA_FILE` | `SYSTEM` |
@@ -209,20 +209,45 @@ CDRs too. Commands sent through the API are not in CDRs, but FreeSWITCH copies t
 
 ### Protocols
 
-The protocol selects the names of the two backend events that carry playback audio. The other events the module acts
-on are the same:
+The protocol tells the module which backend API it is talking to:
 
-| Protocol | Audio | End of audio |
-| --- | --- | --- |
-| `realtime` (default) | `response.output_audio.delta` | `response.output_audio.done` |
-| `realtime-beta` | `response.audio.delta` | `response.audio.done` |
+| Protocol | Channel audio | Backend audio | End of backend audio |
+| --- | --- | --- | --- |
+| `realtime` (default) | `input_audio_buffer.append` | `response.output_audio.delta` | `response.output_audio.done` |
+| `realtime-beta` | `input_audio_buffer.append` | `response.audio.delta` | `response.audio.done` |
+| `live` | `session.input_audio.append` | `session.output_audio.delta` | none |
 
 `realtime` is the current OpenAI Realtime API. `realtime-beta` has the names used before its general availability:
-OpenAI no longer serves them, but some compatible backends do. Elsewhere this document uses the `realtime` names.
+OpenAI no longer serves them, but some compatible backends do. `live` is [GPT-Live](#gpt-live). Elsewhere this document
+describes `realtime`.
 
 The module does not translate messages: JSON events and `send_json` keep the names and session format of the backend.
 It does not add the `OpenAI-Beta` header either; set it with the other headers if a backend requires it. An unknown
 protocol makes `start` return `-ERR`.
+
+#### GPT-Live
+
+Connect to `wss://api.openai.com/v1/live/sessions` with the `live` protocol and `both`. The client must open the session,
+again after every reconnection:
+
+1. Wait for `mod_openai_audio_stream::connect`.
+2. Send `session.start` with `send_json`. Its audio format must match the rates given to `start`: PCM at 24 kHz, the
+   default of both, or 16 kHz.
+3. Channel audio starts flowing when the backend answers `session.started`; earlier audio is discarded.
+
+To close it, `pause` the stream so that no more audio is sent, send `session.close`, wait for the `session.closed` JSON
+event with the final usage, and then `stop`.
+
+GPT-Live audio is continuous in both directions, silence included, which changes some behavior:
+
+- While `send` is muted the module keeps sending audio, as silence.
+- The backend stops speaking by itself when interrupted, so there is no barge-in event to handle.
+- `openai_speech_start` and `openai_speech_stop` are not emitted, because GPT-Live does not mark the end of its speech.
+  Use its transcript events instead.
+- Queued backend audio would delay the rest of the call. Above 200 ms the module skips silence, and above 2 seconds, for
+  example during a `pause`, it drops what is queued.
+- Debug audio files and `play` events are disabled.
+- Raw audio mode and `stereo` are rejected.
 
 ### Runtime Limits
 

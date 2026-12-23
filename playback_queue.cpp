@@ -60,6 +60,11 @@ bool PlaybackQueue::pop(std::vector<int16_t>& audio) {
     return true;
 }
 
+std::size_t PlaybackQueue::queued_samples() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_queued_samples;
+}
+
 void PlaybackQueue::clear() {
     std::lock_guard<std::mutex> lock(m_mutex);
     while (!m_chunks.empty()) {

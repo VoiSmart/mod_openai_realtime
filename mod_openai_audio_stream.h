@@ -62,6 +62,7 @@ struct private_data {
     char bug_name[MAX_BUG_NAME];
     switch_bool_t send_audio;
     switch_bool_t receive_audio;
+    switch_bool_t mute_sends_silence;
     SpeexResamplerState *resampler;
     void *cpp_context;
     uint32_t sampling;

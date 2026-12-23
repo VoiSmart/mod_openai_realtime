@@ -651,7 +651,7 @@ class StreamInstancesTest(ModuleIntegrationBase):
         config_cases = (
             ([marker], "expected a JSON object"),
             ({marker: True}, "unknown key; expected protocol, api_key, headers, tls"),
-            ({"protocol": marker}, "protocol must be realtime or realtime-beta"),
+            ({"protocol": marker}, "protocol must be realtime, realtime-beta or live"),
             ({"api_key": ""}, "api_key must be a non-empty string"),
             ({"api_key": f"{marker}\r\nX-Injected: yes"}, "api_key must not contain CR or LF"),
             (

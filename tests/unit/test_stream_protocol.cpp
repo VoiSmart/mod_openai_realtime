@@ -10,12 +10,13 @@ namespace {
 using stream_protocol::classify_json_message;
 using stream_protocol::find_protocol;
 using stream_protocol::JsonMessageType;
+using stream_protocol::LIVE;
 using stream_protocol::Protocol;
 using stream_protocol::REALTIME;
 using stream_protocol::REALTIME_BETA;
 
 void test_common_message_classification() {
-    for (const Protocol *protocol : {&REALTIME, &REALTIME_BETA}) {
+    for (const Protocol *protocol : {&REALTIME, &REALTIME_BETA, &LIVE}) {
         CHECK(classify_json_message(*protocol, "error") == JsonMessageType::Error);
         CHECK(classify_json_message(*protocol, "response.error") == JsonMessageType::Error);
         CHECK(classify_json_message(*protocol, "input_audio_buffer.speech_started") == JsonMessageType::SpeechStarted);
@@ -36,11 +37,17 @@ void test_audio_events_belong_to_one_protocol() {
     CHECK(classify_json_message(REALTIME_BETA, "response.audio.done") == JsonMessageType::AudioDone);
     CHECK(classify_json_message(REALTIME_BETA, "response.output_audio.delta") == JsonMessageType::Unhandled);
     CHECK(classify_json_message(REALTIME_BETA, "response.output_audio.done") == JsonMessageType::Unhandled);
+
+    CHECK(classify_json_message(LIVE, "session.output_audio.delta") == JsonMessageType::AudioDelta);
+    CHECK(classify_json_message(LIVE, "response.output_audio.done") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(LIVE, "session.started") == JsonMessageType::SessionStarted);
+    CHECK(classify_json_message(REALTIME, "session.started") == JsonMessageType::Unhandled);
 }
 
 void test_protocol_lookup_is_exact() {
     CHECK(find_protocol("realtime") == &REALTIME);
     CHECK(find_protocol("realtime-beta") == &REALTIME_BETA);
+    CHECK(find_protocol("live") == &LIVE);
     for (const char *name : {"", "Realtime", "realtime ", "beta"}) {
         CHECK(find_protocol(name) == nullptr);
     }

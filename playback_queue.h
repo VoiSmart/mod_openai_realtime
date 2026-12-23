@@ -22,6 +22,7 @@ class PlaybackQueue {
     PushResult push(std::vector<int16_t> audio);
     bool pop(std::vector<int16_t>& audio);
     void clear();
+    std::size_t queued_samples();
 
   private:
     const std::size_t m_capacity_samples;
