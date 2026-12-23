@@ -49,7 +49,7 @@ switch_status_t switch_core_media_bug_remove_all_function(switch_core_session_t 
     return real_remove(session, function);
 }
 
-static volatile int close_delayed;
+static switch_atomic_t close_delayed;
 static __thread int delaying_close;
 
 /* Let the delayed CLOSE finish first when another thread prunes too, so FreeSWITCH rescans a stale bug list. */
@@ -57,7 +57,7 @@ uint32_t switch_core_media_bug_prune(switch_core_session_t *session) {
     typedef uint32_t (*prune_fn)(switch_core_session_t *);
     prune_fn real_prune = (prune_fn)dlsym(RTLD_NEXT, "switch_core_media_bug_prune");
     switch_assert(real_prune);
-    if (close_delayed && !delaying_close) {
+    if (switch_atomic_read(&close_delayed) && !delaying_close) {
         usleep(400000);
     }
     return real_prune(session);
@@ -84,11 +84,11 @@ switch_status_t switch_core_media_bug_close(switch_media_bug_t **bug, switch_boo
     if (!delay) {
         return real_close(bug, destroy);
     }
-    close_delayed = 1;
+    switch_atomic_set(&close_delayed, 1);
     delaying_close = 1;
     usleep(300000);
     switch_status_t status = real_close(bug, destroy);
     delaying_close = 0;
-    close_delayed = 0;
+    switch_atomic_set(&close_delayed, 0);
     return status;
 }

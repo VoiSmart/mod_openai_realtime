@@ -250,10 +250,6 @@ class AudioStreamer {
         return m_response_audio_done;
     }
 
-    bool is_terminally_closed() const {
-        return m_terminal_close;
-    }
-
     void openai_speech_started(switch_core_session_t *session) {
         m_openai_speaking = true;
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "(%s) OpenAI started speaking\n",
@@ -422,11 +418,11 @@ class AudioStreamer {
         switch_safe_free(json);
     }
 
-    inline void request_media_bug_close() {
+    void request_media_bug_close(stream_close_state state) {
         // The context outlives the WebSocket thread. Targeting it directly means a late callback
         // can only close its own generation, never a newer bug found through the channel private.
         if (m_context) {
-            switch_atomic_set(&m_context->close_requested, 1);
+            switch_atomic_set(&m_context->close_state, state);
         }
     }
 
@@ -469,15 +465,12 @@ class AudioStreamer {
             if (!webSocket.isAutomaticReconnectionEnabled()) {
                 // No more audio can arrive: let write_frame drain the tail, then tear down.
                 m_response_audio_done = true;
-                m_terminal_close = true;
-                if (!m_context->receive_audio) {
-                    request_media_bug_close();
-                }
+                request_media_bug_close(m_context->receive_audio ? STREAM_CLOSE_DRAINING : STREAM_CLOSE_READY);
             }
         } else if (event == CONNECT_ERROR) {
             request_capture_reset();
             if (!webSocket.isAutomaticReconnectionEnabled()) {
-                request_media_bug_close();
+                request_media_bug_close(STREAM_CLOSE_READY);
             }
         }
     }
@@ -877,7 +870,6 @@ class AudioStreamer {
     bool m_disable_audiofiles = false;
     bool m_openai_speaking = false; // media (write_frame) thread only
     std::atomic<bool> m_response_audio_done{false};
-    std::atomic<bool> m_terminal_close{false};        // connection closed and no reconnection will be attempted
     std::atomic<bool> m_send_failure_logged{false};   // rate-limits the dropped-audio warning to once per episode
     std::atomic<bool> m_capture_reset_pending{false}; // discard capture predating the next successful connection
     std::atomic<bool> m_started{false};
@@ -996,7 +988,7 @@ switch_status_t stream_data_init(private_t *tech_pvt, switch_core_session_t *ses
     switch_atomic_set(&tech_pvt->audio_paused, 0);
     switch_atomic_set(&tech_pvt->user_audio_muted, params.start_muted ? 1 : 0);
     switch_atomic_set(&tech_pvt->openai_audio_muted, 0);
-    switch_atomic_set(&tech_pvt->close_requested, 0);
+    switch_atomic_set(&tech_pvt->close_state, STREAM_CLOSE_NONE);
 
     const size_t buflen = static_cast<size_t>(FRAME_SIZE_8000) * params.capture_output_rate / 8000 * params.channels *
                           params.settings.capture_packet_count;
@@ -2093,13 +2085,7 @@ switch_bool_t write_frame(switch_core_session_t *session, switch_media_bug_t *bu
         return SWITCH_TRUE;
     }
 
-    AudioStreamer *as = audio_streamer(tech_pvt);
     if (switch_atomic_read(&tech_pvt->audio_paused)) {
-        // A paused stream cannot drain queued playback. Once a non-reconnecting peer is gone,
-        // keeping the media bug alive would leave the session permanently unable to restart.
-        if (as && as->is_terminally_closed()) {
-            switch_atomic_set(&tech_pvt->close_requested, 1);
-        }
         return SWITCH_TRUE;
     }
 
@@ -2110,6 +2096,7 @@ switch_bool_t write_frame(switch_core_session_t *session, switch_media_bug_t *bu
     }
 
     // No isConnected() check: queued audio must keep draining after the connection drops
+    AudioStreamer *as = audio_streamer(tech_pvt);
     if (!as) {
         return SWITCH_TRUE;
     }
@@ -2137,7 +2124,7 @@ switch_bool_t write_frame(switch_core_session_t *session, switch_media_bug_t *bu
     }
     bool chunk_enqueued = false;
     // Snapshot before the pop attempt: if the close is already visible here, all audio was already pushed
-    const bool terminal_close = as->is_terminally_closed();
+    const bool draining = switch_atomic_read(&tech_pvt->close_state) == STREAM_CLOSE_DRAINING;
     while (inuse < bytes_needed * 2) {
         std::vector<int16_t> chunk;
         if (!as->pop_audio_queue(chunk)) {
@@ -2156,9 +2143,9 @@ switch_bool_t write_frame(switch_core_session_t *session, switch_media_bug_t *bu
         if (as->is_openai_speaking() && as->is_response_audio_done()) {
             as->openai_speech_stopped(session);
         }
-        if (terminal_close) {
+        if (draining) {
             // Nothing left to play and no new audio can arrive: tear down the stream
-            switch_atomic_set(&tech_pvt->close_requested, 1);
+            switch_atomic_set(&tech_pvt->close_state, STREAM_CLOSE_READY);
         }
         return SWITCH_TRUE;
     }

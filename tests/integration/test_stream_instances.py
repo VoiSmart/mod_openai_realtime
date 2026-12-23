@@ -735,6 +735,8 @@ class StreamInstancesTest(ModuleIntegrationBase):
         self.start_stream(stream="observer", direction="send")
         for argument, message in (
             ("Stream=observer", "Unknown option; expected stream= or config="),
+            ("stream-name=observer", "Unknown option; expected stream= or config="),
+            ("stream2=observer", "Unknown option; expected stream= or config="),
             ("steam=observer", "Unknown option; expected stream= or config="),
             ("observer", "Stop selects a stream with stream=<name> [stream=default]"),
         ):
@@ -888,3 +890,18 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 before,
             )
             self.assertIsNotNone(disconnected, f"{path} survived channel hangup")
+
+
+class ParkedStreamTest(ModuleIntegrationBase):
+    def originate_call(self):
+        # No silence_stream here: the parked channel has no write frames to drive cleanup.
+        self.uuid = assert_ok(self, "originate null/+15555550100 &park()").split()[1]
+
+    def test_terminal_close_releases_paused_receiver_without_write_frames(self):
+        self.start_stream(f"{MOCK_URL}/close-on-command", stream="speaker", direction="recv")
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} pause stream=speaker")
+        close = encode_json({"type": "integration.close"})
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} send_json {close} stream=speaker")
+        self.assertTrue(wait_until(lambda: self.list_streams() == []), "paused receiver stayed attached")
+        self.start_stream(stream="replacement", direction="recv")
+        self.stop_stream(stream="replacement")

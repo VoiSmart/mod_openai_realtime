@@ -1113,7 +1113,9 @@ class ModuleIntegrationTest(ModuleIntegrationBase):
         self.stop_stream()
 
     def assert_stop_overlaps_hangup(self, stream):
-        self.start_stream(stream=stream)
+        # Keep the closing handshake from triggering terminal cleanup on READ_PING
+        # before the probe holds stop. Here hangup must be the one to enter CLOSE.
+        self.start_stream(stream=stream, config={"no_reconnect": False})
         selector = f" stream={stream}" if stream is not None else ""
         before = len(mock_events())
         with self.hold_stop_before_removal(f"uuid_openai_audio_stream {self.uuid} stop{selector}") as markers:
