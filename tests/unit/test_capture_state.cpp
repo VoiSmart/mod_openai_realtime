@@ -1,4 +1,4 @@
-#include "capture_state.h"
+#include "stream/capture_state.h"
 #include "test_support.h"
 
 namespace {

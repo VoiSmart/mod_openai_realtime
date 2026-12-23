@@ -1,4 +1,4 @@
-#include "stream_config.h"
+#include "stream/stream_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <memory>
 #include <unordered_set>
 
-#include "stream_json.h"
+#include "stream/stream_json.h"
 
 namespace {
 

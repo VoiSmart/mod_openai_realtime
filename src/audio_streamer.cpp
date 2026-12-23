@@ -6,8 +6,8 @@
 #include <utility>
 
 #include "base64.h"
-#include "stream_config.h"
-#include "stream_json.h"
+#include "stream/stream_config.h"
+#include "stream/stream_json.h"
 
 namespace audio_stream {
 namespace {

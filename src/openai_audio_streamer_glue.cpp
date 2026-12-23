@@ -7,10 +7,10 @@
 #include <string>
 #include <vector>
 
-#include "stream_json.h"
-#include "stream_lifecycle.h"
-#include "stream_media.h"
-#include "stream_protocol.h"
+#include "stream/stream_json.h"
+#include "stream/stream_lifecycle.h"
+#include "stream/stream_media.h"
+#include "stream/stream_protocol.h"
 
 using audio_stream::audio_streamer;
 using audio_stream::AudioStreamer;

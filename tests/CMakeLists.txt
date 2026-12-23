@@ -6,7 +6,7 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(MODULE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
+set(MODULE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../src")
 
 enable_testing()
 add_subdirectory(unit)

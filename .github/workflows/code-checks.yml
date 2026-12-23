@@ -80,7 +80,7 @@ jobs:
         shell: bash
         run: |
           set -eux
-          header_filter="^${GITHUB_WORKSPACE}/([^/]+\\.h|tests/.*\\.h)$"
+          header_filter="^${GITHUB_WORKSPACE}/(src|tests)/.*\\.h$"
           git ls-files -z -- '*.c' '*.cc' '*.cpp' '*.cxx' ':!:libs' ':!:tests' |
             xargs -0 -r clang-tidy --config-file=.clang-tidy --header-filter="$header_filter" -p build
           git ls-files -z -- 'tests/*.c' 'tests/*.cc' 'tests/*.cpp' 'tests/*.cxx' |

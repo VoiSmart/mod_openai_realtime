@@ -1,9 +1,9 @@
-#include "stream_json.h"
+#include "stream/stream_json.h"
 
 #include <exception>
 
 #include "base64.h"
-#include "stream_protocol.h"
+#include "stream/stream_protocol.h"
 
 namespace audio_stream {
 

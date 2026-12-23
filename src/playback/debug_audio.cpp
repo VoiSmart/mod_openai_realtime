@@ -1,4 +1,4 @@
-#include "debug_audio.h"
+#include "playback/debug_audio.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -8,7 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "stream_config.h"
+#include "stream/stream_config.h"
 
 namespace audio_stream {
 

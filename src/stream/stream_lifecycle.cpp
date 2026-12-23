@@ -1,4 +1,4 @@
-#include "stream_lifecycle.h"
+#include "stream/stream_lifecycle.h"
 
 #include <cstddef>
 #include <cstring>
@@ -11,8 +11,8 @@
 
 #include <switch_buffer.h>
 
-#include "stream_config.h"
-#include "stream_media.h"
+#include "stream/stream_config.h"
+#include "stream/stream_media.h"
 
 using audio_stream::audio_streamer;
 using audio_stream::AudioStreamer;

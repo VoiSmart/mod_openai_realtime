@@ -1,8 +1,8 @@
-#include "playback_decoder.h"
+#include "playback/playback_decoder.h"
 
 #include <cstring>
 
-#include "stream_config.h"
+#include "stream/stream_config.h"
 
 namespace audio_stream {
 

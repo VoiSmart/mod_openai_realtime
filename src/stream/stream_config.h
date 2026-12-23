@@ -2,7 +2,7 @@
 #define STREAM_CONFIG_H
 
 #include "openai_audio_streamer_glue.h"
-#include "stream_protocol.h"
+#include "stream/stream_protocol.h"
 
 #include <string>
 

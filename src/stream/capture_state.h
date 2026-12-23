@@ -1,7 +1,7 @@
 #ifndef CAPTURE_STATE_H
 #define CAPTURE_STATE_H
 
-#include "stream_protocol.h"
+#include "stream/stream_protocol.h"
 
 #include <atomic>
 #include <cstdint>

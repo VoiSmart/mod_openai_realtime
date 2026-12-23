@@ -1,4 +1,4 @@
-#include "stream_protocol.h"
+#include "stream/stream_protocol.h"
 #include "test_support.h"
 
 #include <cstring>

@@ -1,11 +1,11 @@
 #ifndef AUDIO_STREAMER_H
 #define AUDIO_STREAMER_H
 
-#include "capture_state.h"
-#include "debug_audio.h"
 #include "mod_openai_audio_stream.h"
-#include "playback_decoder.h"
-#include "playback_queue.h"
+#include "playback/debug_audio.h"
+#include "playback/playback_decoder.h"
+#include "playback/playback_queue.h"
+#include "stream/capture_state.h"
 
 #include <atomic>
 #include <cstddef>

@@ -1,4 +1,4 @@
-#include "playback_queue.h"
+#include "playback/playback_queue.h"
 #include "test_support.h"
 
 #include <stdexcept>

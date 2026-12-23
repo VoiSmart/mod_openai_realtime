@@ -42,7 +42,9 @@ PLAYBACK_DURATION_TOLERANCE_SECONDS = 0.1
 FREESWITCH_LOG = Path(os.environ.get("FREESWITCH_RUNTIME_LOG", "/tmp/mod-openai-freeswitch.log"))
 ARTIFACT_DIR = Path(os.environ["TEST_ARTIFACT_DIR"]) if os.environ.get("TEST_ARTIFACT_DIR") else None
 MODULE_LOG_SOURCES = {
-    source.name for source in Path(__file__).resolve().parents[2].iterdir() if source.suffix in {".c", ".cpp"}
+    source.name
+    for source in (Path(__file__).resolve().parents[2] / "src").rglob("*")
+    if source.suffix in {".c", ".cpp"}
 }
 # FreeSWITCH can truncate a long message before its newline. The next entry still
 # starts with a timestamp and severity, optionally preceded by the channel UUID.
