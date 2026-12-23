@@ -119,6 +119,7 @@ start; later changes do not affect a running stream, even when it reconnects. Ot
 
 | Variable                               | Description                                             | Default |
 | -------------------------------------- | ------------------------------------------------------- | ------- |
+| STREAM_PROTOCOL                        | `realtime` or `realtime-beta`; see [Protocols](#protocols) | realtime |
 | STREAM_MESSAGE_DEFLATE                 | no effect: messages are always sent uncompressed        | off     |
 | STREAM_HEART_BEAT                      | number of seconds (1 to 3600), interval to send the heart beat | off     |
 | STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket and `send_json` payloads in module logs, not in events | off     |
@@ -162,6 +163,7 @@ different backends and credentials. The value is the Base64 encoding of a JSON o
 
 | Key | Type | Replaces | Default |
 | --- | --- | --- | --- |
+| `protocol` | `realtime` or `realtime-beta` | `STREAM_PROTOCOL` | `realtime` |
 | `api_key` | non-empty string | `STREAM_OPENAI_API_KEY` | none |
 | `headers` | object of string values | `STREAM_EXTRA_HEADERS` | none |
 | `tls.ca_file` | non-empty string: a path, `SYSTEM` or `NONE` | `STREAM_TLS_CA_FILE` | `SYSTEM` |
@@ -204,6 +206,23 @@ to the call flow of XML and JSON CDRs, including a `config=` value. Channel vari
 CDRs too. Commands sent through the API are not in CDRs, but FreeSWITCH copies their arguments, including those of
 `uuid_setvar`, into its `API` event (`API-Command-Argument`), and those of `bgapi` also into `BACKGROUND_JOB`
 (`Job-Command-Arg`). Give event socket access only to clients allowed to read the credentials.
+
+### Protocols
+
+The protocol selects the names of the two backend events that carry playback audio. The other events the module acts
+on are the same:
+
+| Protocol | Audio | End of audio |
+| --- | --- | --- |
+| `realtime` (default) | `response.output_audio.delta` | `response.output_audio.done` |
+| `realtime-beta` | `response.audio.delta` | `response.audio.done` |
+
+`realtime` is the current OpenAI Realtime API. `realtime-beta` has the names used before its general availability:
+OpenAI no longer serves them, but some compatible backends do. Elsewhere this document uses the `realtime` names.
+
+The module does not translate messages: JSON events and `send_json` keep the names and session format of the backend.
+It does not add the `OpenAI-Beta` header either; set it with the other headers if a backend requires it. An unknown
+protocol makes `start` return `-ERR`.
 
 ### Runtime Limits
 

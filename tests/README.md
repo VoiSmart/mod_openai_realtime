@@ -66,8 +66,8 @@ reconnects, API errors, invalid input, headers, and logging. Lifecycle tests cov
 simultaneous terminal closes on a bridged call, unload refusal with active streams, and unload/reload after stop. A
 test-only preload probe controls race timing; it is not shipped with the module.
 
-Named streams and start configs are covered in `integration/test_stream_instances.py`, and `list` in
-`integration/test_stream_list.py`.
+Named streams and start configs are covered in `integration/test_stream_instances.py`, `list` in
+`integration/test_stream_list.py`, and protocol selection in `integration/test_protocols.py`.
 
 `integration/run.sh` starts the mock with `--tls-dir`: it generates a throwaway CA in `/tmp/mod-openai-mock-tls` and
 serves WSS on ports 18443 (certificate for `localhost`), 18444 (certificate for another name), and 18445 (another

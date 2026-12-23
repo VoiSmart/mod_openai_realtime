@@ -2,10 +2,23 @@
 
 #include <cctype>
 #include <cstring>
+#include <initializer_list>
 
 namespace stream_protocol {
 
-JsonMessageType classify_json_message(const char *type) {
+const Protocol REALTIME = {"realtime", "response.output_audio.delta", "response.output_audio.done"};
+const Protocol REALTIME_BETA = {"realtime-beta", "response.audio.delta", "response.audio.done"};
+
+const Protocol *find_protocol(const char *name) {
+    for (const Protocol *protocol : {&REALTIME, &REALTIME_BETA}) {
+        if (std::strcmp(name, protocol->name) == 0) {
+            return protocol;
+        }
+    }
+    return nullptr;
+}
+
+JsonMessageType classify_json_message(const Protocol& protocol, const char *type) {
     if (!type) {
         return JsonMessageType::Unhandled;
     }
@@ -18,10 +31,10 @@ JsonMessageType classify_json_message(const char *type) {
     if (std::strcmp(type, "input_audio_buffer.speech_stopped") == 0) {
         return JsonMessageType::SpeechStopped;
     }
-    if (std::strcmp(type, "response.output_audio.delta") == 0) {
+    if (std::strcmp(type, protocol.audio_delta) == 0) {
         return JsonMessageType::AudioDelta;
     }
-    if (std::strcmp(type, "response.output_audio.done") == 0) {
+    if (std::strcmp(type, protocol.audio_done) == 0) {
         return JsonMessageType::AudioDone;
     }
     return JsonMessageType::Unhandled;

@@ -33,6 +33,7 @@
 // Connection settings of one stream: from its start config=, or from channel variables for a default
 // stream started without one. Named streams without config= keep these defaults.
 struct stream_config {
+    const stream_protocol::Protocol *protocol = &stream_protocol::REALTIME;
     int heartbeat_seconds = 0;
     bool suppress_log = false;
     int capture_packet_count = 1;
@@ -101,7 +102,7 @@ class AudioStreamer {
           m_playback_queue(static_cast<std::size_t>(params.playback_output_rate) * MAX_PLAYBACK_QUEUE_SECONDS,
                            MAX_AUDIO_CHUNK_SAMPLES),
           m_disable_audiofiles(params.settings.disable_audio_files), m_raw_audio_mode(params.raw_audio_mode),
-          m_context(context) {
+          m_protocol(params.settings.protocol), m_context(context) {
 
         const stream_config& settings = params.settings;
         ix::SocketTLSOptions tlsOptions;
@@ -625,7 +626,7 @@ class AudioStreamer {
         if (!json_audio || *json_audio == '\0') {
             resetPlaybackDecoderState();
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                              "(%s) processMessage - response.output_audio.delta no audio data\n", m_logId.c_str());
+                              "(%s) processMessage - %s no audio data\n", m_logId.c_str(), m_protocol->audio_delta);
             return SWITCH_FALSE;
         }
 
@@ -700,7 +701,7 @@ class AudioStreamer {
                               m_logId.c_str(), json_type ? json_type : "null");
         }
 
-        switch (stream_protocol::classify_json_message(json_type)) {
+        switch (stream_protocol::classify_json_message(*m_protocol, json_type)) {
             case stream_protocol::JsonMessageType::Error:
                 if (m_suppress_log) {
                     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
@@ -828,6 +829,7 @@ class AudioStreamer {
     std::atomic<bool> m_capture_reset_pending{false}; // discard capture predating the next successful connection
     std::atomic<bool> m_started{false};
     bool m_raw_audio_mode = false;
+    const stream_protocol::Protocol *m_protocol;
     private_t *m_context = nullptr;      // owner context; valid until the WebSocket thread has been joined
     uint8_t m_pending_raw_byte = 0;      // trailing odd PCM16 byte carried to the next playback message
     bool m_has_pending_raw_byte = false; // WebSocket thread only
@@ -1322,14 +1324,16 @@ bool parse_start_config(const cJSON *root, stream_config& config, stream_error_t
     if (!cJSON_IsObject(root)) {
         return config_fail(error, "expected a JSON object");
     }
+    std::string protocol = config.protocol->name;
     std::string api_key;
     int buffer_ms = 20;
     if (!check_config_keys(root,
-                           {"api_key", "headers", "tls", "heart_beat", "buffer_ms", "no_reconnect", "suppress_log",
-                            "disable_audiofiles"},
-                           "unknown key; expected api_key, headers, tls, heart_beat, buffer_ms, no_reconnect, "
-                           "suppress_log or disable_audiofiles",
+                           {"protocol", "api_key", "headers", "tls", "heart_beat", "buffer_ms", "no_reconnect",
+                            "suppress_log", "disable_audiofiles"},
+                           "unknown key; expected protocol, api_key, headers, tls, heart_beat, buffer_ms, "
+                           "no_reconnect, suppress_log or disable_audiofiles",
                            error) ||
+        !read_config_string(root, "protocol", protocol, error) ||
         !read_config_string(root, "api_key", api_key, error) ||
         !read_config_int(root, "heart_beat", 1, MAX_HEARTBEAT_SECONDS, config.heartbeat_seconds,
                          "must be an integer from 1 to 3600", error) ||
@@ -1339,6 +1343,10 @@ bool parse_start_config(const cJSON *root, stream_config& config, stream_error_t
         !read_config_bool(root, "suppress_log", config.suppress_log, error) ||
         !read_config_bool(root, "disable_audiofiles", config.disable_audio_files, error)) {
         return false;
+    }
+    config.protocol = stream_protocol::find_protocol(protocol.c_str());
+    if (!config.protocol) {
+        return config_key_fail(error, "protocol", "must be realtime or realtime-beta");
     }
     config.capture_packet_count = buffer_ms / 20;
     const cJSON *headers = cJSON_GetObjectItemCaseSensitive(root, "headers");
@@ -1360,9 +1368,17 @@ bool parse_start_config(const cJSON *root, stream_config& config, stream_error_t
 }
 
 // Channel variables configure the default stream started without config=. Unlike config=, invalid values
-// are ignored with a warning; only line breaks in the headers or API key fail the start.
+// are ignored with a warning; only an unknown protocol or a line break in the headers or API key fails the start.
 bool read_channel_config(switch_core_session_t *session, switch_channel_t *channel, stream_config& config,
                          stream_error_t *error) {
+    const char *protocol = switch_channel_get_variable(channel, "STREAM_PROTOCOL");
+    if (protocol) {
+        config.protocol = stream_protocol::find_protocol(protocol);
+        if (!config.protocol) {
+            stream_fail(error, "STREAM_PROTOCOL must be realtime or realtime-beta");
+            return false;
+        }
+    }
     config.disable_reconnect = switch_channel_var_true(channel, "STREAM_NO_RECONNECT");
     config.disable_tls_hostname_validation = switch_channel_var_true(channel, "STREAM_TLS_DISABLE_HOSTNAME_VALIDATION");
     const char *tls_ca_file = switch_channel_get_variable(channel, "STREAM_TLS_CA_FILE");
@@ -1456,9 +1472,16 @@ bool legacy_raw_audio_mode(switch_core_session_t *session, switch_channel_t *cha
 // Variables that configure only the default stream started without config=. The privacy variables
 // STREAM_SUPPRESS_LOG and STREAM_DISABLE_AUDIOFILES are absent: they apply to every stream.
 const char *const DEFAULT_STREAM_VARIABLES[] = {
-    "STREAM_OPENAI_API_KEY", "STREAM_EXTRA_HEADERS", "STREAM_TLS_CA_FILE",
-    "STREAM_TLS_KEY_FILE",   "STREAM_TLS_CERT_FILE", "STREAM_TLS_DISABLE_HOSTNAME_VALIDATION",
-    "STREAM_HEART_BEAT",     "STREAM_BUFFER_SIZE",   "STREAM_NO_RECONNECT",
+    "STREAM_PROTOCOL",
+    "STREAM_OPENAI_API_KEY",
+    "STREAM_EXTRA_HEADERS",
+    "STREAM_TLS_CA_FILE",
+    "STREAM_TLS_KEY_FILE",
+    "STREAM_TLS_CERT_FILE",
+    "STREAM_TLS_DISABLE_HOSTNAME_VALIDATION",
+    "STREAM_HEART_BEAT",
+    "STREAM_BUFFER_SIZE",
+    "STREAM_NO_RECONNECT",
     "STREAM_RAW_AUDIO",
 };
 
@@ -1750,6 +1773,10 @@ switch_status_t stream_session_init(switch_core_session_t *session, responseHand
     }
     if (settings.disable_audio_files) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Audio files will not be saved.\n");
+    }
+    if (settings.protocol != &stream_protocol::REALTIME) {
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "Stream %s uses the %s protocol.\n",
+                          options->name, settings.protocol->name);
     }
     if (raw_audio_mode) {
         const char *raw_audio_source = options->raw_audio ? "API" : "deprecated channel variable";

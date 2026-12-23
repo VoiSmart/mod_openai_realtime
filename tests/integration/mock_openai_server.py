@@ -282,6 +282,8 @@ class MockRealtimeServer:
                         await self.send_raw_audio_oversized_boundary_response(websocket)
                     elif path == "/no-response-id":
                         await self.send_audio_response(websocket, response_id=None)
+                    elif path == "/realtime-beta":
+                        await self.send_audio_response(websocket, event_prefix="response.audio")
                     else:
                         await self.send_audio_response(websocket)
                 elif message_type == "integration.reused_response_id":
@@ -299,13 +301,15 @@ class MockRealtimeServer:
         await websocket.send(json.dumps({"type": "integration.rejections_complete"}))
         await self.record("rejected-messages-sent")
 
-    async def send_audio_delta(self, websocket, response_id, audio):
-        payload = {"type": "response.output_audio.delta", "delta": base64.b64encode(audio).decode("ascii")}
+    async def send_audio_delta(self, websocket, response_id, audio, event_prefix="response.output_audio"):
+        payload = {"type": f"{event_prefix}.delta", "delta": base64.b64encode(audio).decode("ascii")}
         if response_id is not None:
             payload["response_id"] = response_id
         await websocket.send(json.dumps(payload))
 
-    async def send_audio_response(self, websocket, response_id="integration-response"):
+    async def send_audio_response(
+        self, websocket, response_id="integration-response", event_prefix="response.output_audio"
+    ):
         sample_rate = 24000
         frequency = 1000
         duration_seconds = 0.6
@@ -317,11 +321,11 @@ class MockRealtimeServer:
         while offset < len(audio):
             chunk_size = chunk_sizes[chunk_index % len(chunk_sizes)] * 2
             chunk = audio[offset : offset + chunk_size]
-            await self.send_audio_delta(websocket, response_id, chunk)
+            await self.send_audio_delta(websocket, response_id, chunk, event_prefix)
             offset += len(chunk)
             chunk_index += 1
 
-        await websocket.send(json.dumps({"type": "response.output_audio.done", "response_id": response_id}))
+        await websocket.send(json.dumps({"type": f"{event_prefix}.done", "response_id": response_id}))
         await websocket.send(json.dumps({"type": "input_audio_buffer.speech_stopped"}))
         await self.record(
             "audio-response-sent",
