@@ -53,6 +53,9 @@ typedef struct {
     struct private_data *head;
 } stream_registry_t;
 
+/* Only READ_PING removes the bug. A receiver may first need WRITE_REPLACE to drain its tail. */
+enum stream_close_state { STREAM_CLOSE_NONE, STREAM_CLOSE_DRAINING, STREAM_CLOSE_READY };
+
 struct private_data {
     switch_media_bug_t *bug; // Protected by mutex; NULL after CLOSE. Context lives in the session pool.
     switch_mutex_t *mutex;
@@ -62,6 +65,7 @@ struct private_data {
     char bug_name[MAX_BUG_NAME];
     switch_bool_t send_audio;
     switch_bool_t receive_audio;
+    switch_bool_t mute_sends_silence;
     SpeexResamplerState *resampler;
     void *cpp_context;
     uint32_t sampling;
@@ -69,7 +73,7 @@ struct private_data {
     switch_atomic_t audio_paused;
     switch_atomic_t user_audio_muted;
     switch_atomic_t openai_audio_muted;
-    switch_atomic_t close_requested;
+    switch_atomic_t close_state;
     switch_buffer_t *sbuffer;
     int rtp_packets;
     switch_buffer_t *playback_buffer;

@@ -5,7 +5,7 @@
 ![Code-Checks](https://github.com/VoiSmart/mod_openai_realtime/actions/workflows/code-checks.yml/badge.svg?branch=main)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat)](LICENSE)
 
-**mod_openai_realtime** streams PCM16 audio between a FreeSWITCH channel and one or more OpenAI Realtime or compatible WebSocket endpoints.
+**mod_openai_realtime** streams PCM16 audio between a FreeSWITCH channel and one or more OpenAI Realtime, GPT-Live or compatible WebSocket endpoints.
 
 > [!WARNING]
 > This is a standalone fork of `mod_audio_stream`, not affiliated with the original project.
@@ -119,6 +119,7 @@ start; later changes do not affect a running stream, even when it reconnects. Ot
 
 | Variable                               | Description                                             | Default |
 | -------------------------------------- | ------------------------------------------------------- | ------- |
+| STREAM_PROTOCOL                        | `realtime`, `realtime-beta` or `live`; see [Protocols](#protocols) | realtime |
 | STREAM_MESSAGE_DEFLATE                 | no effect: messages are always sent uncompressed        | off     |
 | STREAM_HEART_BEAT                      | number of seconds (1 to 3600), interval to send the heart beat | off     |
 | STREAM_SUPPRESS_LOG                    | true or 1, suppresses WebSocket and `send_json` payloads in module logs, not in events | off     |
@@ -162,6 +163,7 @@ different backends and credentials. The value is the Base64 encoding of a JSON o
 
 | Key | Type | Replaces | Default |
 | --- | --- | --- | --- |
+| `protocol` | `realtime`, `realtime-beta` or `live` | `STREAM_PROTOCOL` | `realtime` |
 | `api_key` | non-empty string | `STREAM_OPENAI_API_KEY` | none |
 | `headers` | object of string values | `STREAM_EXTRA_HEADERS` | none |
 | `tls.ca_file` | non-empty string: a path, `SYSTEM` or `NONE` | `STREAM_TLS_CA_FILE` | `SYSTEM` |
@@ -205,13 +207,75 @@ CDRs too. Commands sent through the API are not in CDRs, but FreeSWITCH copies t
 `uuid_setvar`, into its `API` event (`API-Command-Argument`), and those of `bgapi` also into `BACKGROUND_JOB`
 (`Job-Command-Arg`). Give event socket access only to clients allowed to read the credentials.
 
+### Protocols
+
+The protocol tells the module which backend API it is talking to:
+
+| Protocol | Channel audio | Backend audio | End of backend audio |
+| --- | --- | --- | --- |
+| `realtime` (default) | `input_audio_buffer.append` | `response.output_audio.delta` | `response.output_audio.done` |
+| `realtime-beta` | `input_audio_buffer.append` | `response.audio.delta` | `response.audio.done` |
+| `live` | `session.input_audio.append` | `session.output_audio.delta` | none |
+
+`realtime` is the current OpenAI Realtime API. `realtime-beta` has the names used before its general availability:
+OpenAI no longer serves them, but some compatible backends do. The rest of this document uses the `realtime` event
+names; [GPT-Live](#gpt-live) lists what works differently there.
+
+The module does not translate messages: JSON events and `send_json` keep the names and session format of the backend.
+It does not add the `OpenAI-Beta` header either; set it with the other headers if a backend requires it. An unknown
+protocol makes `start` return `-ERR`.
+
+#### GPT-Live
+
+Select the protocol in the stream config, or with `STREAM_PROTOCOL` for the default stream:
+
+```bash
+CONFIG=$(printf '%s' '{"protocol": "live", "api_key": "sk-...", "no_reconnect": true}' | base64 -w0)
+fs_cli -x "uuid_openai_audio_stream <uuid> start wss://api.openai.com/v1/live/sessions mono config=$CONFIG"
+```
+
+The client opens the session:
+
+1. Wait for `mod_openai_audio_stream::connect`.
+2. Send `session.start`. The model goes here, not in the URI:
+
+   ```bash
+   START=$(printf '%s' '{"type": "session.start", "session": {"model": "gpt-live-1.2", "audio": {"format": {"type": "audio/pcm", "rate": 24000}}}}' | base64 -w0)
+   fs_cli -x "uuid_openai_audio_stream <uuid> send_json $START"
+   ```
+
+   The format applies to both directions. For `"rate": 16000`, start the stream with `mono 16k 16k`.
+3. Channel audio starts flowing after the backend answers `session.started`. Earlier audio is discarded, including
+   any partial packet buffered for `buffer_ms`.
+
+To close it, send `session.close`, wait for the `session.closed` JSON event with the final usage, and `stop` the stream.
+On `session.closed` the module stops sending channel audio even if the WebSocket stays open. It forwards the event
+to the client. A later WebSocket disconnect also ends a stream with `no_reconnect`.
+
+The example disables reconnection because every connection needs a new session, with its own history and cost. A client
+that allows it must send `session.start` after each `connect`, but not when it has seen `session.closed`.
+
+GPT-Live audio is continuous in both directions, silence included, which changes some behavior:
+
+- While `send` is muted the module keeps sending audio, as silence. `pause` sends nothing, and GPT-Live expects
+  continuous input: use `mute` while the session is open.
+- The backend stops speaking by itself when interrupted, so there is no barge-in event to handle.
+- `openai_speech_start` and `openai_speech_stop` are not emitted, because GPT-Live does not mark the end of its speech.
+  Its transcript events do not follow playback timing.
+- The playback queue keeps at most the latest 2 seconds of audio, even when a single delta is longer. Silent deltas
+  only fill the queue up to 200 ms. Audio received during a `pause` is dropped.
+- Debug audio files and `play` events are disabled.
+- Raw audio mode and `stereo` are rejected, and so are rates other than 16k or 24k or different in the two directions.
+
 ### Runtime Limits
 
 The module bounds JSON nesting, application-level peer processing and playback memory:
 
 - After IXWebSocket has assembled an inbound text or binary message, payloads larger than 8 MiB are dropped before JSON, Base64, or PCM processing. This does not bound WebSocket transport aggregation or decompression.
 - JSON nested deeper than 128 levels is rejected before parsing: backend messages are dropped, while `send_json` and final `stop` payloads return `-ERR` (stop still completes).
-- Decoded playback audio is queued up to 180 seconds. Audio that would exceed this capacity is dropped; overflow logging is re-enabled after the backlog falls below half capacity.
+- Realtime and Realtime Beta queue up to 180 seconds of decoded playback audio. Incoming audio that would exceed
+  this capacity is dropped. Overflow logging resumes after the backlog falls below half capacity.
+  [GPT-Live](#gpt-live) uses the shorter queue described above.
 - The number of streams per channel is not limited. Each start allocates buffers that are released only at hangup, so
   prefer `pause` and `mute` to frequent restarts.
 - Debug WAV files accumulate until stream cleanup, with no per-stream disk limit. Set `STREAM_DISABLE_AUDIOFILES=true` to disable them.
@@ -381,8 +445,9 @@ uuid_openai_audio_stream <uuid> stop [<base64json>] [stream=<name>]
 ```
 Stops the stream. The optional payload follows the same validation rules as `send_json` and is sent before the
 WebSocket closes. An invalid final payload is not sent and makes the command return `-ERR`, but teardown still
-completes. The name of an active stream in place of the payload is rejected without stopping anything: select it with
-`stream=<name>`.
+completes. Unknown options such as `stream-name=bot` and active stream names in place of the payload are rejected
+without stopping anything. Select a stream with `stream=<name>`. Backend replies to the final payload are not
+delivered. If you need them, use `send_json`, wait for the reply, and then `stop`.
 
 ```text
 uuid_openai_audio_stream <uuid> pause [stream=<name>]
@@ -404,8 +469,9 @@ Keeps the media bug alive while silencing the selected audio direction. Defaults
 - `recv` (alias `openai`): block OpenAI playback from reaching the channel.
 - `all` (alias `both`): mute every audio direction enabled for this stream; an error does not undo changes already applied.
 
-When `mute` changes caller audio from unmuted to muted, the module flushes buffered caller audio and sends
-a block containing one second of silence if the WebSocket is connected.
+When caller audio becomes muted, the module flushes buffered samples. For `realtime` and `realtime-beta`, it then
+sends one second of silence if the WebSocket is connected. For [GPT-Live](#gpt-live), it sends silence continuously
+while the session is open.
 
 ```text
 uuid_openai_audio_stream <uuid> unmute [send | recv | all] [stream=<name>]

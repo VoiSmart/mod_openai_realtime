@@ -54,15 +54,31 @@ option(USE_TLS "Use TLS for secure WebSocket connections" ON)
 add_subdirectory(libs/IXWebSocket)
 
 add_library(mod_openai_audio_stream SHARED
-    mod_openai_audio_stream.c
-    mod_openai_audio_stream.h
-    openai_audio_streamer_glue.h
-    openai_audio_streamer_glue.cpp
-    playback_queue.cpp
-    playback_queue.h
-    stream_protocol.cpp
-    stream_protocol.h
-    base64.cpp
+    src/mod_openai_audio_stream.c
+    src/mod_openai_audio_stream.h
+    src/openai_audio_streamer_glue.cpp
+    src/openai_audio_streamer_glue.h
+    src/audio_streamer.cpp
+    src/audio_streamer.h
+    src/base64.cpp
+    src/base64.h
+    src/stream/capture_state.h
+    src/stream/stream_config.cpp
+    src/stream/stream_config.h
+    src/stream/stream_json.cpp
+    src/stream/stream_json.h
+    src/stream/stream_lifecycle.cpp
+    src/stream/stream_lifecycle.h
+    src/stream/stream_media.cpp
+    src/stream/stream_media.h
+    src/stream/stream_protocol.cpp
+    src/stream/stream_protocol.h
+    src/playback/debug_audio.cpp
+    src/playback/debug_audio.h
+    src/playback/playback_decoder.cpp
+    src/playback/playback_decoder.h
+    src/playback/playback_queue.cpp
+    src/playback/playback_queue.h
 )
 
 set_target_properties(mod_openai_audio_stream PROPERTIES
@@ -77,6 +93,7 @@ set_target_properties(mod_openai_audio_stream PROPERTIES
 target_compile_features(mod_openai_audio_stream PRIVATE c_std_99)
 
 target_include_directories(mod_openai_audio_stream PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/IXWebSocket
 )
 

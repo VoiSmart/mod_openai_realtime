@@ -16,7 +16,7 @@ from pathlib import Path
 from websockets.frames import Opcode
 from websockets.legacy.server import WebSocketServerProtocol, serve
 
-MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024  # Keep in sync with openai_audio_streamer_glue.cpp.
+MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024  # Keep in sync with audio_streamer.cpp.
 
 # TLS listeners started with --tls-dir. Every server certificate is issued by the generated CA:
 # one names localhost, the others a host the client never connects to.
@@ -170,6 +170,7 @@ class MockRealtimeServer:
             connection_number=connection_number,
             authorization_headers=headers.get_all("Authorization"),
             integration_headers=headers.get_all("X-Integration-Test"),
+            origin=headers.get("Origin"),
             **tls_fields,
         )
 
@@ -181,7 +182,10 @@ class MockRealtimeServer:
 
             # Exercise the startup ordering: the peer is allowed to send a message as soon as
             # the WebSocket opens, before the first caller audio frame reaches the module.
-            await websocket.send(json.dumps({"type": "session.updated", "session": {"id": "mock-session"}}))
+            live = path.startswith("/live")
+            live_rate = 24000
+            if not live:
+                await websocket.send(json.dumps({"type": "session.updated", "session": {"id": "mock-session"}}))
 
             async for message in websocket:
                 if isinstance(message, bytes):
@@ -209,6 +213,7 @@ class MockRealtimeServer:
                     path
                     in {
                         "/close-on-command",
+                        "/live-reconnect",
                         "/gated-reconnect",
                         "/gated-api-errors",
                         "/gated-stream-list",
@@ -222,7 +227,7 @@ class MockRealtimeServer:
                     await self.record("closed", path=path, connection_number=connection_number)
                     return
 
-                if message_type == "input_audio_buffer.append":
+                if message_type == ("session.input_audio.append" if live else "input_audio_buffer.append"):
                     try:
                         audio = base64.b64decode(payload.get("audio", ""), validate=True)
                     except (ValueError, TypeError):
@@ -247,7 +252,15 @@ class MockRealtimeServer:
                         "message", path=path, connection_number=connection_number, type=message_type, payload=payload
                     )
 
-                if message_type == "session.update":
+                if message_type == "session.start":
+                    live_rate = payload["session"].get("audio", {}).get("format", {}).get("rate", 24000)
+                    await websocket.send(json.dumps({"type": "session.started", "session": payload.get("session", {})}))
+                elif message_type == "session.close":
+                    # The WebSocket can outlive the session.
+                    await websocket.send(json.dumps({"type": "session.closed"}))
+                elif message_type == "integration.live_audio":
+                    await self.send_live_audio(websocket, live_rate, payload)
+                elif message_type == "session.update":
                     await websocket.send(json.dumps({"type": "session.updated", "session": payload.get("session", {})}))
                 elif message_type == "response.create":
                     if path == "/underrun":
@@ -282,6 +295,8 @@ class MockRealtimeServer:
                         await self.send_raw_audio_oversized_boundary_response(websocket)
                     elif path == "/no-response-id":
                         await self.send_audio_response(websocket, response_id=None)
+                    elif path == "/realtime-beta":
+                        await self.send_audio_response(websocket, event_prefix="response.audio")
                     else:
                         await self.send_audio_response(websocket)
                 elif message_type == "integration.reused_response_id":
@@ -299,13 +314,15 @@ class MockRealtimeServer:
         await websocket.send(json.dumps({"type": "integration.rejections_complete"}))
         await self.record("rejected-messages-sent")
 
-    async def send_audio_delta(self, websocket, response_id, audio):
-        payload = {"type": "response.output_audio.delta", "delta": base64.b64encode(audio).decode("ascii")}
+    async def send_audio_delta(self, websocket, response_id, audio, event_prefix="response.output_audio"):
+        payload = {"type": f"{event_prefix}.delta", "delta": base64.b64encode(audio).decode("ascii")}
         if response_id is not None:
             payload["response_id"] = response_id
         await websocket.send(json.dumps(payload))
 
-    async def send_audio_response(self, websocket, response_id="integration-response"):
+    async def send_audio_response(
+        self, websocket, response_id="integration-response", event_prefix="response.output_audio"
+    ):
         sample_rate = 24000
         frequency = 1000
         duration_seconds = 0.6
@@ -317,11 +334,11 @@ class MockRealtimeServer:
         while offset < len(audio):
             chunk_size = chunk_sizes[chunk_index % len(chunk_sizes)] * 2
             chunk = audio[offset : offset + chunk_size]
-            await self.send_audio_delta(websocket, response_id, chunk)
+            await self.send_audio_delta(websocket, response_id, chunk, event_prefix)
             offset += len(chunk)
             chunk_index += 1
 
-        await websocket.send(json.dumps({"type": "response.output_audio.done", "response_id": response_id}))
+        await websocket.send(json.dumps({"type": f"{event_prefix}.done", "response_id": response_id}))
         await websocket.send(json.dumps({"type": "input_audio_buffer.speech_stopped"}))
         await self.record(
             "audio-response-sent",
@@ -329,6 +346,19 @@ class MockRealtimeServer:
             frequency=frequency,
             duration_seconds=duration_seconds,
         )
+
+    async def send_live_audio(self, websocket, sample_rate, payload):
+        """Send a burst of continuous PCM without an end-of-speech event."""
+        frequency = 1000
+        # A quiet prefix exercises silence detection. A loud one identifies old audio in the recording.
+        audio = pcm16_tone(sample_rate, 700, payload["prefix_seconds"], amplitude=payload["prefix_amplitude"])
+        audio += pcm16_tone(sample_rate, frequency, payload["tone_seconds"])
+        if payload["partial_sample"]:
+            audio += b"\x01"
+        chunk_size = len(audio) if payload["single_delta"] else sample_rate // 10 * 2
+        for offset in range(0, len(audio), chunk_size):
+            await self.send_audio_delta(websocket, None, audio[offset : offset + chunk_size], "session.output_audio")
+        await self.record("live-audio-sent", frequency=frequency)
 
     async def send_error_response(self, websocket, request):
         marker = request.get("metadata", {}).get("marker", "missing-marker")

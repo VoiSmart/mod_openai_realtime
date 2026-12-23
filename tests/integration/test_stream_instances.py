@@ -3,6 +3,7 @@
 import base64
 import json
 import time
+import wave
 from pathlib import Path
 
 from audio import AUDIBLE_SAMPLE_THRESHOLD, PCM16_BYTES_PER_SAMPLE, audible_duration, tone_durations
@@ -24,6 +25,7 @@ from mock_openai_server import (
     TLS_CLIENT_NAME,
     TLS_TRUSTED_PORT,
     TLS_WRONG_NAME_PORT,
+    pcm16_tone,
 )
 from test_module import (
     MOCK_TLS_DIR,
@@ -389,6 +391,57 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 self.command("observer", "resume")
         self.stop_stream(stream="observer")
 
+    def assert_debug_play_events(self, stream_api, endpoint, sample_rate, expected_pcm, event_fields):
+        assert_ok(self, f"uuid_setvar {self.uuid} STREAM_DISABLE_AUDIOFILES false")
+        temp_dir = Path(api("global_getvar temp_dir"))
+        name = "speaker_1"
+        paths = [temp_dir / f"{self.uuid}_{name}_{index}.tmp.wav" for index in range(2)]
+
+        # Both endpoints split a PCM16 sample across frames. Each complete WAV gets one event,
+        # and reusing the stream name must restart file numbering after cleanup.
+        for _ in range(2):
+            with FreeSwitchEventSocket(self.uuid) as socket:
+                self.start_stream(
+                    f"{MOCK_URL}/{endpoint}",
+                    stream_api=stream_api,
+                    playback_rate=f"{sample_rate // 1000}k",
+                    direction="recv",
+                    stream=name,
+                )
+                for path in paths:
+                    self.trigger_response(f"{endpoint}-response-sent", stream_api=stream_api, stream=name)
+                    played = self.wait_for_stream_event(socket, PLAY_EVENT, name)
+                    self.assertEqual(json.loads(played["_body"]), {"file": str(path), **event_fields})
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    with wave.open(str(path), "rb") as wav:
+                        self.assertEqual(wav.getnchannels(), 1)
+                        self.assertEqual(wav.getsampwidth(), PCM16_BYTES_PER_SAMPLE)
+                        self.assertEqual(wav.getframerate(), sample_rate)
+                        self.assertEqual(wav.readframes(wav.getnframes()), expected_pcm)
+
+                self.stop_stream(stream_api=stream_api, stream=name)
+                self.wait_for_stream_event(socket, DISCONNECT_EVENT, name)
+                self.assertEqual(socket.seen_events.count((self.uuid, PLAY_EVENT)), len(paths))
+                self.assertEqual(list(temp_dir.glob(f"{self.uuid}_{name}_*.tmp.wav")), [])
+
+    def test_raw_play_event_and_complete_pcm(self):
+        self.assert_debug_play_events(
+            stream_api="uuid_raw_audio_stream",
+            endpoint="raw-audio-debug",
+            sample_rate=8000,
+            expected_pcm=pcm16_tone(8000, 600, 0.04),
+            event_fields={},
+        )
+
+    def test_json_play_event_and_complete_pcm(self):
+        self.assert_debug_play_events(
+            stream_api="uuid_openai_audio_stream",
+            endpoint="debug-audio",
+            sample_rate=24000,
+            expected_pcm=pcm16_tone(24000, 1000, 0.1),
+            event_fields={"type": "response.output_audio.delta", "response_id": "integration-debug-audio-response"},
+        )
+
     def test_start_config_isolates_stream_connections(self):
         # Channel settings that a per-key merge would leak into configured streams.
         assert_ok(self, f'uuid_setvar {self.uuid} STREAM_EXTRA_HEADERS {{"X-Integration-Test":"channel"}}')
@@ -650,7 +703,8 @@ class StreamInstancesTest(ModuleIntegrationBase):
         )
         config_cases = (
             ([marker], "expected a JSON object"),
-            ({marker: True}, "unknown key; expected api_key, headers, tls"),
+            ({marker: True}, "unknown key; expected protocol, api_key, headers, tls"),
+            ({"protocol": marker}, "protocol must be realtime, realtime-beta or live"),
             ({"api_key": ""}, "api_key must be a non-empty string"),
             ({"api_key": f"{marker}\r\nX-Injected: yes"}, "api_key must not contain CR or LF"),
             (
@@ -734,6 +788,8 @@ class StreamInstancesTest(ModuleIntegrationBase):
         self.start_stream(stream="observer", direction="send")
         for argument, message in (
             ("Stream=observer", "Unknown option; expected stream= or config="),
+            ("stream-name=observer", "Unknown option; expected stream= or config="),
+            ("stream2=observer", "Unknown option; expected stream= or config="),
             ("steam=observer", "Unknown option; expected stream= or config="),
             ("observer", "Stop selects a stream with stream=<name> [stream=default]"),
         ):
@@ -887,3 +943,18 @@ class StreamInstancesTest(ModuleIntegrationBase):
                 before,
             )
             self.assertIsNotNone(disconnected, f"{path} survived channel hangup")
+
+
+class ParkedStreamTest(ModuleIntegrationBase):
+    def originate_call(self):
+        # No silence_stream here: the parked channel has no write frames to drive cleanup.
+        self.uuid = assert_ok(self, "originate null/+15555550100 &park()").split()[1]
+
+    def test_terminal_close_releases_paused_receiver_without_write_frames(self):
+        self.start_stream(f"{MOCK_URL}/close-on-command", stream="speaker", direction="recv")
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} pause stream=speaker")
+        close = encode_json({"type": "integration.close"})
+        assert_ok(self, f"uuid_openai_audio_stream {self.uuid} send_json {close} stream=speaker")
+        self.assertTrue(wait_until(lambda: self.list_streams() == []), "paused receiver stayed attached")
+        self.start_stream(stream="replacement", direction="recv")
+        self.stop_stream(stream="replacement")

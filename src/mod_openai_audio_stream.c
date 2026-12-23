@@ -60,10 +60,17 @@ static switch_bool_t capture_callback(switch_media_bug_t *bug, void *user_data, 
 
         case SWITCH_ABC_TYPE_READ:
             return stream_frame(bug);
-        case SWITCH_ABC_TYPE_READ_PING:
+        case SWITCH_ABC_TYPE_READ_PING: {
             /* Streams end only here, on the read thread: FreeSWITCH can free a bug twice when the read and
                write threads prune different bugs at once. Unlike READ, the ping also runs on CNG frames. */
-            return switch_atomic_read(&tech_pvt->close_requested) ? SWITCH_FALSE : SWITCH_TRUE;
+            const uint32_t state = switch_atomic_read(&tech_pvt->close_state);
+            /* A paused receiver cannot drain, and a parked channel may never get another write frame. */
+            if (state == STREAM_CLOSE_READY ||
+                (state == STREAM_CLOSE_DRAINING && switch_atomic_read(&tech_pvt->audio_paused))) {
+                return SWITCH_FALSE;
+            }
+            return SWITCH_TRUE;
+        }
         case SWITCH_ABC_TYPE_WRITE_REPLACE:
             write_frame(session, bug);
             break;
@@ -348,7 +355,7 @@ static void remove_argument(char *argv[], unsigned int *argc, unsigned int index
 
 /* Base64 has '=' only at its end and a WebSocket URI has other characters before it. */
 static switch_bool_t looks_like_option(const char *argument) {
-    size_t length = strspn(argument, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_");
+    size_t length = strspn(argument, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-");
     return length && argument[length] == '=' && argument[length + 1] && argument[length + 1] != '=' ? SWITCH_TRUE
                                                                                                     : SWITCH_FALSE;
 }

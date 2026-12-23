@@ -30,7 +30,12 @@ endfunction()
 
 add_stream_test(test_stream_protocol
     test_stream_protocol.cpp
-    ${MODULE_SOURCE_DIR}/stream_protocol.cpp
+    ${MODULE_SOURCE_DIR}/stream/stream_protocol.cpp
+)
+
+add_stream_test(test_capture_state
+    test_capture_state.cpp
+    ${MODULE_SOURCE_DIR}/stream/stream_protocol.cpp
 )
 
 add_stream_test(test_base64
@@ -40,6 +45,6 @@ add_stream_test(test_base64
 
 add_stream_test(test_playback_queue
     test_playback_queue.cpp
-    ${MODULE_SOURCE_DIR}/playback_queue.cpp
+    ${MODULE_SOURCE_DIR}/playback/playback_queue.cpp
 )
 target_link_libraries(test_playback_queue PRIVATE Threads::Threads)

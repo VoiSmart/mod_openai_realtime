@@ -1,4 +1,4 @@
-#include "playback_queue.h"
+#include "playback/playback_queue.h"
 #include "test_support.h"
 
 #include <stdexcept>
@@ -34,6 +34,36 @@ void test_empty_audio_is_a_noop() {
 
     std::vector<int16_t> audio;
     CHECK(!queue.pop(audio));
+}
+
+void test_continuous_keeps_the_latest_samples_across_chunks() {
+    PlaybackQueue queue(6, 3);
+    queue.push_continuous({101, 102, 103, 104, 105, 106}, 2);
+    queue.push_continuous({107, 108, 109, 110}, 2);
+    // Drop a whole chunk and only the oldest sample of the next one.
+    expect_chunk(queue, {105, 106});
+    expect_chunk(queue, {107, 108, 109});
+    expect_chunk(queue, {110});
+
+    queue.push_continuous({111, 112}, 2);
+    queue.push_continuous({201, 202, 203, 204, 205, 206, 207, 208}, 2);
+    expect_chunk(queue, {203, 204, 205});
+    expect_chunk(queue, {206, 207, 208});
+    std::vector<int16_t> empty;
+    CHECK(!queue.pop(empty));
+}
+
+void test_continuous_silence_never_displaces_speech() {
+    PlaybackQueue queue(6, 6);
+    queue.push_continuous({100}, 3);
+    queue.push_continuous({64, -64, 10, 0}, 3);
+    queue.push_continuous({0, 0, 0, 0, 0, 0, 0}, 3);
+    queue.push_continuous({-65, 65}, 3);
+    expect_chunk(queue, {100});
+    expect_chunk(queue, {64, -64});
+    expect_chunk(queue, {-65, 65});
+    std::vector<int16_t> empty;
+    CHECK(!queue.pop(empty));
 }
 
 void test_overflow_episode_and_recovery() {
@@ -116,6 +146,9 @@ int main() {
     int failures = 0;
     failures += run_test("playback queue FIFO chunking", test_fifo_and_chunking);
     failures += run_test("playback queue empty input", test_empty_audio_is_a_noop);
+    failures += run_test("continuous playback keeps the newest samples",
+                         test_continuous_keeps_the_latest_samples_across_chunks);
+    failures += run_test("continuous silence target", test_continuous_silence_never_displaces_speech);
     failures += run_test("playback queue overflow recovery", test_overflow_episode_and_recovery);
     failures += run_test("playback queue overflow hysteresis", test_overflow_hysteresis_waits_for_queue_drain);
     failures += run_test("playback queue clear", test_clear_resets_queue_and_overflow_state);

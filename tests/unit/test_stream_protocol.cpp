@@ -1,4 +1,4 @@
-#include "stream_protocol.h"
+#include "stream/stream_protocol.h"
 #include "test_support.h"
 
 #include <cstring>
@@ -7,20 +7,53 @@
 
 namespace {
 
+using stream_protocol::classify_json_message;
+using stream_protocol::find_protocol;
 using stream_protocol::JsonMessageType;
+using stream_protocol::LIVE;
+using stream_protocol::Protocol;
+using stream_protocol::REALTIME;
+using stream_protocol::REALTIME_BETA;
 
-void test_message_classification() {
-    CHECK(stream_protocol::classify_json_message("error") == JsonMessageType::Error);
-    CHECK(stream_protocol::classify_json_message("response.error") == JsonMessageType::Error);
-    CHECK(stream_protocol::classify_json_message("input_audio_buffer.speech_started") ==
-          JsonMessageType::SpeechStarted);
-    CHECK(stream_protocol::classify_json_message("input_audio_buffer.speech_stopped") ==
-          JsonMessageType::SpeechStopped);
-    CHECK(stream_protocol::classify_json_message("response.output_audio.delta") == JsonMessageType::AudioDelta);
-    CHECK(stream_protocol::classify_json_message("response.output_audio.done") == JsonMessageType::AudioDone);
-    CHECK(stream_protocol::classify_json_message("response.created") == JsonMessageType::Unhandled);
-    CHECK(stream_protocol::classify_json_message("") == JsonMessageType::Unhandled);
-    CHECK(stream_protocol::classify_json_message(nullptr) == JsonMessageType::Unhandled);
+void test_common_message_classification() {
+    for (const Protocol *protocol : {&REALTIME, &REALTIME_BETA, &LIVE}) {
+        CHECK(classify_json_message(*protocol, "error") == JsonMessageType::Error);
+        CHECK(classify_json_message(*protocol, "response.error") == JsonMessageType::Error);
+        CHECK(classify_json_message(*protocol, "input_audio_buffer.speech_started") == JsonMessageType::SpeechStarted);
+        CHECK(classify_json_message(*protocol, "input_audio_buffer.speech_stopped") == JsonMessageType::SpeechStopped);
+        CHECK(classify_json_message(*protocol, "response.created") == JsonMessageType::Unhandled);
+        CHECK(classify_json_message(*protocol, "") == JsonMessageType::Unhandled);
+        CHECK(classify_json_message(*protocol, nullptr) == JsonMessageType::Unhandled);
+    }
+}
+
+void test_audio_events_belong_to_one_protocol() {
+    CHECK(classify_json_message(REALTIME, "response.output_audio.delta") == JsonMessageType::AudioDelta);
+    CHECK(classify_json_message(REALTIME, "response.output_audio.done") == JsonMessageType::AudioDone);
+    CHECK(classify_json_message(REALTIME, "response.audio.delta") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(REALTIME, "response.audio.done") == JsonMessageType::Unhandled);
+
+    CHECK(classify_json_message(REALTIME_BETA, "response.audio.delta") == JsonMessageType::AudioDelta);
+    CHECK(classify_json_message(REALTIME_BETA, "response.audio.done") == JsonMessageType::AudioDone);
+    CHECK(classify_json_message(REALTIME_BETA, "response.output_audio.delta") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(REALTIME_BETA, "response.output_audio.done") == JsonMessageType::Unhandled);
+
+    CHECK(classify_json_message(LIVE, "session.output_audio.delta") == JsonMessageType::AudioDelta);
+    CHECK(classify_json_message(LIVE, "response.output_audio.done") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(LIVE, "session.started") == JsonMessageType::SessionStarted);
+    CHECK(classify_json_message(LIVE, "session.closed") == JsonMessageType::SessionClosed);
+    CHECK(classify_json_message(REALTIME, "session.started") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(REALTIME, "session.closed") == JsonMessageType::Unhandled);
+    CHECK(classify_json_message(REALTIME_BETA, "session.closed") == JsonMessageType::Unhandled);
+}
+
+void test_protocol_lookup_is_exact() {
+    CHECK(find_protocol("realtime") == &REALTIME);
+    CHECK(find_protocol("realtime-beta") == &REALTIME_BETA);
+    CHECK(find_protocol("live") == &LIVE);
+    for (const char *name : {"", "Realtime", "realtime ", "beta"}) {
+        CHECK(find_protocol(name) == nullptr);
+    }
 }
 
 void test_json_depth_limit() {
@@ -134,7 +167,9 @@ void test_utf8_validation() {
 
 int main() {
     int failures = 0;
-    failures += run_test("message classification", test_message_classification);
+    failures += run_test("common message classification", test_common_message_classification);
+    failures += run_test("audio events belong to one protocol", test_audio_events_belong_to_one_protocol);
+    failures += run_test("protocol lookup is exact", test_protocol_lookup_is_exact);
     failures += run_test("JSON depth limit", test_json_depth_limit);
     failures += run_test("valid WebSocket URIs", test_valid_websocket_uris);
     failures += run_test("invalid WebSocket URIs", test_invalid_websocket_uris);

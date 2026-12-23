@@ -49,7 +49,8 @@ Requires a C/C++ toolchain, CMake 3.18+, and Python 3.9+. Docker and FreeSWITCH 
 ./tests/run-unit.sh --sanitizers
 ```
 
-CTest covers protocol parsing, Base64, the playback queue, ESL framing/timeouts, and mock event handling.
+CTest covers protocol parsing, capture state across sessions and reconnects, Base64, the playback queue,
+ESL framing/timeouts, mock event handling, and FreeSWITCH log filtering.
 Normal and sanitized builds use `build/tests` and `build/tests-sanitized`. Override the path with `BUILD_DIR`
 and parallelism with `CMAKE_BUILD_PARALLEL_LEVEL`. Sanitized builds also need the compiler's sanitizer runtimes.
 To rerun only the Python tests after building:
@@ -66,8 +67,8 @@ reconnects, API errors, invalid input, headers, and logging. Lifecycle tests cov
 simultaneous terminal closes on a bridged call, unload refusal with active streams, and unload/reload after stop. A
 test-only preload probe controls race timing; it is not shipped with the module.
 
-Named streams and start configs are covered in `integration/test_stream_instances.py`, and `list` in
-`integration/test_stream_list.py`.
+Named streams and start configs are covered in `integration/test_stream_instances.py`, `list` in
+`integration/test_stream_list.py`, and protocol selection and GPT-Live in `integration/test_protocols.py`.
 
 `integration/run.sh` starts the mock with `--tls-dir`: it generates a throwaway CA in `/tmp/mod-openai-mock-tls` and
 serves WSS on ports 18443 (certificate for `localhost`), 18444 (certificate for another name), and 18445 (another

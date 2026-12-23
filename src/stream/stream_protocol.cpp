@@ -1,27 +1,81 @@
-#include "stream_protocol.h"
+#include "stream/stream_protocol.h"
 
 #include <cctype>
 #include <cstring>
+#include <initializer_list>
 
 namespace stream_protocol {
 
-JsonMessageType classify_json_message(const char *type) {
+const Protocol REALTIME = {
+    /*name=*/"realtime",
+    /*input_audio=*/"input_audio_buffer.append",
+    /*audio_delta=*/"response.output_audio.delta",
+    /*audio_done=*/"response.output_audio.done",
+    /*session_started=*/nullptr,
+    /*session_closed=*/nullptr,
+    /*continuous_audio=*/false,
+};
+
+const Protocol REALTIME_BETA = {
+    /*name=*/"realtime-beta",
+    /*input_audio=*/"input_audio_buffer.append",
+    /*audio_delta=*/"response.audio.delta",
+    /*audio_done=*/"response.audio.done",
+    /*session_started=*/nullptr,
+    /*session_closed=*/nullptr,
+    /*continuous_audio=*/false,
+};
+
+const Protocol LIVE = {
+    /*name=*/"live",
+    /*input_audio=*/"session.input_audio.append",
+    /*audio_delta=*/"session.output_audio.delta",
+    /*audio_done=*/nullptr,
+    /*session_started=*/"session.started",
+    /*session_closed=*/"session.closed",
+    /*continuous_audio=*/true,
+};
+
+namespace {
+
+bool is_event(const char *type, const char *name) {
+    return name && std::strcmp(type, name) == 0;
+}
+
+} // namespace
+
+const Protocol *find_protocol(const char *name) {
+    for (const Protocol *protocol : {&REALTIME, &REALTIME_BETA, &LIVE}) {
+        if (std::strcmp(name, protocol->name) == 0) {
+            return protocol;
+        }
+    }
+    return nullptr;
+}
+
+JsonMessageType classify_json_message(const Protocol& protocol, const char *type) {
     if (!type) {
         return JsonMessageType::Unhandled;
     }
     if (std::strstr(type, "error")) {
         return JsonMessageType::Error;
     }
-    if (std::strcmp(type, "input_audio_buffer.speech_started") == 0) {
+    if (is_event(type, protocol.session_started)) {
+        return JsonMessageType::SessionStarted;
+    }
+    if (is_event(type, protocol.session_closed)) {
+        return JsonMessageType::SessionClosed;
+    }
+    if (is_event(type, "input_audio_buffer.speech_started")) {
         return JsonMessageType::SpeechStarted;
     }
-    if (std::strcmp(type, "input_audio_buffer.speech_stopped") == 0) {
+    if (is_event(type, "input_audio_buffer.speech_stopped")) {
         return JsonMessageType::SpeechStopped;
     }
-    if (std::strcmp(type, "response.output_audio.delta") == 0) {
+    if (is_event(type, protocol.audio_delta)) {
         return JsonMessageType::AudioDelta;
     }
-    if (std::strcmp(type, "response.output_audio.done") == 0) {
+    if (is_event(type, protocol.audio_done)) {
         return JsonMessageType::AudioDone;
     }
     return JsonMessageType::Unhandled;
