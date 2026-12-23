@@ -1,5 +1,6 @@
 #include "openai_audio_streamer_glue.h"
 #include "debug_audio.h"
+#include "playback_decoder.h"
 #include "stream_config.h"
 #include "stream_json.h"
 
@@ -64,14 +65,13 @@ class AudioStreamer {
     AudioStreamer(const char *session_id, const StreamParams& params, private_t *context)
         : m_sessionId(session_id), m_streamName(params.stream_name), m_logId(m_sessionId + "/" + m_streamName),
           m_notify(params.response_handler), m_suppress_log(params.settings.suppress_log),
-          m_debug_files(m_sessionId, params), m_playback_input_rate(params.playback_input_rate),
-          m_playback_output_rate(params.playback_output_rate),
+          m_debug_files(m_sessionId, params), m_decoder(params, m_logId.c_str()),
           // Keep the write thread from moving a large continuous delta into the playback
           // buffer in one pop, beyond the reach of the queue's backlog limit.
           m_playback_queue(
-              m_playback_output_rate * (params.settings.protocol->continuous_audio ? CONTINUOUS_BACKLOG_SECONDS
-                                                                                   : MAX_PLAYBACK_QUEUE_SECONDS),
-              params.settings.protocol->continuous_audio ? m_playback_output_rate * CONTINUOUS_CHUNK_MS / 1000
+              m_decoder.output_rate() * (params.settings.protocol->continuous_audio ? CONTINUOUS_BACKLOG_SECONDS
+                                                                                    : MAX_PLAYBACK_QUEUE_SECONDS),
+              params.settings.protocol->continuous_audio ? m_decoder.output_rate() * CONTINUOUS_CHUNK_MS / 1000
                                                          : MAX_AUDIO_CHUNK_SAMPLES),
           // A file per message is only useful for bounded responses.
           m_disable_audiofiles(params.settings.disable_audio_files || params.settings.protocol->continuous_audio),
@@ -112,26 +112,10 @@ class AudioStreamer {
 
         webSocket.setOnMessageCallback(
             [this](const ix::WebSocketMessagePtr& message) { handleWebSocketMessage(message); });
-
-        if (params.receive_audio && m_playback_input_rate != m_playback_output_rate) {
-            int err = 0;
-            m_resampler =
-                speex_resampler_init(1, m_playback_input_rate, m_playback_output_rate, SWITCH_RESAMPLE_QUALITY, &err);
-            if (!m_resampler || err != RESAMPLER_ERR_SUCCESS) {
-                // convertRawAudio drops incoming audio in this state rather than playing it at the wrong rate
-                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-                                  "(%s) Error initializing playback resampler %u -> %u: %s\n", m_logId.c_str(),
-                                  m_playback_input_rate, m_playback_output_rate, speex_resampler_strerror(err));
-            }
-        }
     }
 
     ~AudioStreamer() {
         disconnect();
-        if (m_resampler) {
-            speex_resampler_destroy(m_resampler);
-            m_resampler = nullptr;
-        }
     }
 
     bool start() {
@@ -282,7 +266,7 @@ class AudioStreamer {
                 m_oversized_message_logged = true;
             }
             if (message->binary && m_raw_audio_mode) {
-                resetPlaybackDecoderState();
+                m_decoder.reset(m_logId.c_str());
             }
             return;
         }
@@ -313,7 +297,7 @@ class AudioStreamer {
         }
 
         std::string aligned_audio;
-        auto converted = convertRawAudio(message->str, m_disable_audiofiles ? nullptr : &aligned_audio);
+        auto converted = m_decoder.decode(message->str, m_disable_audiofiles ? nullptr : &aligned_audio);
         if (!m_disable_audiofiles && !aligned_audio.empty()) {
             const auto path = m_debug_files.save(aligned_audio, m_logId.c_str());
             if (!path.empty()) {
@@ -331,7 +315,7 @@ class AudioStreamer {
         m_oversized_message_logged = false;
         m_unexpected_binary_logged = false;
         // A new connection starts a new PCM stream.
-        resetPlaybackDecoderState();
+        m_decoder.reset(m_logId.c_str());
 
         cJSON *root = cJSON_CreateObject();
         if (root) {
@@ -443,75 +427,6 @@ class AudioStreamer {
         }
     }
 
-    std::vector<int16_t> convertRawAudio(const std::string& input_raw, std::string *aligned_raw = nullptr) {
-        if (aligned_raw) {
-            aligned_raw->clear();
-        }
-        // Frames are segments of a continuous PCM16 stream: an odd frame length must not shift
-        // the sample alignment of the following frames, so carry the trailing byte over
-        const char *data = input_raw.data();
-        size_t size = input_raw.size();
-        std::string stitched;
-        if (m_has_pending_raw_byte) {
-            stitched.reserve(size + 1);
-            stitched.push_back(static_cast<char>(m_pending_raw_byte));
-            stitched.append(input_raw);
-            data = stitched.data();
-            size = stitched.size();
-            m_has_pending_raw_byte = false;
-        }
-        if (size % 2 != 0) {
-            m_pending_raw_byte = static_cast<uint8_t>(data[size - 1]);
-            m_has_pending_raw_byte = true;
-            --size;
-        }
-        if (size == 0) {
-            return {};
-        }
-        if (aligned_raw) {
-            aligned_raw->assign(data, size);
-        }
-        size_t in_samples = size / 2;
-
-        if (!m_resampler) {
-            if (m_playback_input_rate != m_playback_output_rate) {
-                // the playback resampler failed to initialize: dropping the audio is safer
-                // than feeding the channel at the wrong rate
-                return {};
-            }
-            std::vector<int16_t> buffer(in_samples);
-            std::memcpy(buffer.data(), data, size);
-            return buffer;
-        }
-
-        double scaled = static_cast<double>(in_samples) * m_playback_output_rate / m_playback_input_rate;
-        size_t out_samples = static_cast<size_t>(scaled) + 1;
-
-        if (in_samples > UINT32_MAX || out_samples > UINT32_MAX) {
-            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Too many samples to resample: in=%zu, out=%zu\n",
-                              in_samples, out_samples);
-            return {};
-        }
-
-        std::vector<int16_t> in_buffer(in_samples);
-        std::vector<int16_t> out_buffer(out_samples);
-
-        std::memcpy(in_buffer.data(), data, size);
-
-        spx_uint32_t in_len = static_cast<spx_uint32_t>(in_samples);
-        spx_uint32_t out_len = static_cast<spx_uint32_t>(out_samples);
-
-        int err = speex_resampler_process_int(m_resampler, 0, in_buffer.data(), &in_len, out_buffer.data(), &out_len);
-
-        if (err != RESAMPLER_ERR_SUCCESS) {
-            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Resampling failed with error code: %d\n", err);
-            return {};
-        }
-
-        out_buffer.resize(out_len);
-        return out_buffer;
-    }
-
     void notifyPlaybackFile(const std::string& filePath) {
         switch_core_session_t *psession = switch_core_session_locate(m_sessionId.c_str());
         if (!psession) {
@@ -537,13 +452,13 @@ class AudioStreamer {
         m_playback_queue.clear();
         request_playback_clear();
         m_response_audio_done = true;
-        resetPlaybackDecoderState();
+        m_decoder.reset(m_logId.c_str());
     }
 
     switch_bool_t handleAudioDelta(switch_core_session_t *session, cJSON *json, std::string& message) {
         const char *json_audio = cJSON_GetObjectCstr(json, "delta");
         if (!json_audio || *json_audio == '\0') {
-            resetPlaybackDecoderState();
+            m_decoder.reset(m_logId.c_str());
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                               "(%s) processMessage - %s no audio data\n", m_logId.c_str(), m_protocol->audio_delta);
             return SWITCH_FALSE;
@@ -553,7 +468,7 @@ class AudioStreamer {
         try {
             raw_audio = base64_decode_strict(json_audio);
         } catch (const std::exception& e) {
-            resetPlaybackDecoderState();
+            m_decoder.reset(m_logId.c_str());
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                               "(%s) processMessage - base64 decode error: %s\n", m_logId.c_str(), e.what());
             return SWITCH_FALSE;
@@ -570,7 +485,7 @@ class AudioStreamer {
         }
 
         std::string aligned_audio;
-        auto resampled = convertRawAudio(raw_audio, m_disable_audiofiles ? nullptr : &aligned_audio);
+        auto resampled = m_decoder.decode(raw_audio, m_disable_audiofiles ? nullptr : &aligned_audio);
         bool notify_play = false;
         if (!m_disable_audiofiles && !aligned_audio.empty()) {
             const std::string file_path = m_debug_files.save(aligned_audio, m_logId.c_str());
@@ -658,7 +573,7 @@ class AudioStreamer {
                 switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
                                   "(%s) processMessage - audio done\n", m_logId.c_str());
                 m_response_audio_done = true;
-                resetPlaybackDecoderState();
+                m_decoder.reset(m_logId.c_str());
                 break;
             case stream_protocol::JsonMessageType::Unhandled:
                 break;
@@ -676,7 +591,7 @@ class AudioStreamer {
         if (m_protocol->continuous_audio) {
             if (!switch_atomic_read(&m_context->audio_paused)) {
                 m_playback_queue.push_continuous(std::move(audio_data),
-                                                 m_playback_output_rate * CONTINUOUS_BACKLOG_TARGET_MS / 1000);
+                                                 m_decoder.output_rate() * CONTINUOUS_BACKLOG_TARGET_MS / 1000);
             }
             return;
         }
@@ -686,18 +601,6 @@ class AudioStreamer {
                               "(%s) push_audio_queue: playback queue reached its %zu-second capacity; dropping "
                               "incoming audio that does not fit\n",
                               m_logId.c_str(), MAX_PLAYBACK_QUEUE_SECONDS);
-        }
-    }
-
-    void resetPlaybackDecoderState() {
-        m_pending_raw_byte = 0;
-        m_has_pending_raw_byte = false;
-        if (m_resampler) {
-            const int result = speex_resampler_reset_mem(m_resampler);
-            if (result != RESAMPLER_ERR_SUCCESS) {
-                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%s) failed to reset playback resampler: %s\n",
-                                  m_logId.c_str(), speex_resampler_strerror(result));
-            }
         }
     }
 
@@ -741,9 +644,7 @@ class AudioStreamer {
     bool m_suppress_log;
     audio_stream::DebugAudioFiles m_debug_files;
 
-    uint32_t m_playback_input_rate;
-    uint32_t m_playback_output_rate;
-    SpeexResamplerState *m_resampler = nullptr;
+    audio_stream::PlaybackDecoder m_decoder;
     audio_stream::PlaybackQueue m_playback_queue;
     std::atomic<uint64_t> m_playback_clear_gen{0};
     uint64_t m_playback_clear_gen_seen = 0; // media (write_frame) thread only
@@ -756,9 +657,7 @@ class AudioStreamer {
     std::atomic<bool> m_connected{false}; // the connect event still needs its disconnect
     bool m_raw_audio_mode = false;
     const stream_protocol::Protocol *m_protocol;
-    private_t *m_context = nullptr;      // owner context; valid until the WebSocket thread has been joined
-    uint8_t m_pending_raw_byte = 0;      // trailing odd PCM16 byte carried to the next playback message
-    bool m_has_pending_raw_byte = false; // WebSocket thread only
+    private_t *m_context = nullptr; // owner context; valid until the WebSocket thread has been joined
     // WebSocket-thread-only latches, reset for each connection.
     bool m_oversized_message_logged = false;
     bool m_unexpected_binary_logged = false;
