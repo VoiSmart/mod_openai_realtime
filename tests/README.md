@@ -49,7 +49,8 @@ Requires a C/C++ toolchain, CMake 3.18+, and Python 3.9+. Docker and FreeSWITCH 
 ./tests/run-unit.sh --sanitizers
 ```
 
-CTest covers protocol parsing, Base64, the playback queue, ESL framing/timeouts, and mock event handling.
+CTest covers protocol parsing, capture state across sessions and reconnects, Base64, the playback queue,
+ESL framing/timeouts, mock event handling, and FreeSWITCH log filtering.
 Normal and sanitized builds use `build/tests` and `build/tests-sanitized`. Override the path with `BUILD_DIR`
 and parallelism with `CMAKE_BUILD_PARALLEL_LEVEL`. Sanitized builds also need the compiler's sanitizer runtimes.
 To rerun only the Python tests after building:

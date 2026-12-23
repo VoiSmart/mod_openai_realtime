@@ -33,6 +33,11 @@ add_stream_test(test_stream_protocol
     ${MODULE_SOURCE_DIR}/stream_protocol.cpp
 )
 
+add_stream_test(test_capture_state
+    test_capture_state.cpp
+    ${MODULE_SOURCE_DIR}/stream_protocol.cpp
+)
+
 add_stream_test(test_base64
     test_base64.cpp
     ${MODULE_SOURCE_DIR}/base64.cpp

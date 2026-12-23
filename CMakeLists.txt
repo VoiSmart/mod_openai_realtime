@@ -58,6 +58,7 @@ add_library(mod_openai_audio_stream SHARED
     mod_openai_audio_stream.h
     openai_audio_streamer_glue.h
     openai_audio_streamer_glue.cpp
+    capture_state.h
     stream_json.cpp
     stream_json.h
     stream_config.cpp
