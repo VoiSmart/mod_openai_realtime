@@ -62,6 +62,8 @@ add_library(mod_openai_audio_stream SHARED
     stream_json.h
     stream_config.cpp
     stream_config.h
+    debug_audio.cpp
+    debug_audio.h
     playback_queue.cpp
     playback_queue.h
     stream_protocol.cpp

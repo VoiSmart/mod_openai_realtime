@@ -1,26 +1,20 @@
 #include "openai_audio_streamer_glue.h"
+#include "debug_audio.h"
 #include "stream_config.h"
 #include "stream_json.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <ixwebsocket/IXWebSocket.h>
 #include <switch_buffer.h>
@@ -69,8 +63,9 @@ class AudioStreamer {
   public:
     AudioStreamer(const char *session_id, const StreamParams& params, private_t *context)
         : m_sessionId(session_id), m_streamName(params.stream_name), m_logId(m_sessionId + "/" + m_streamName),
-          m_notify(params.response_handler), m_suppress_log(params.settings.suppress_log), m_playFile(0),
-          m_playback_input_rate(params.playback_input_rate), m_playback_output_rate(params.playback_output_rate),
+          m_notify(params.response_handler), m_suppress_log(params.settings.suppress_log),
+          m_debug_files(m_sessionId, params), m_playback_input_rate(params.playback_input_rate),
+          m_playback_output_rate(params.playback_output_rate),
           // Keep the write thread from moving a large continuous delta into the playback
           // buffer in one pop, beyond the reach of the queue's backlog limit.
           m_playback_queue(
@@ -133,7 +128,6 @@ class AudioStreamer {
 
     ~AudioStreamer() {
         disconnect();
-        deleteFiles();
         if (m_resampler) {
             speex_resampler_destroy(m_resampler);
             m_resampler = nullptr;
@@ -321,7 +315,10 @@ class AudioStreamer {
         std::string aligned_audio;
         auto converted = convertRawAudio(message->str, m_disable_audiofiles ? nullptr : &aligned_audio);
         if (!m_disable_audiofiles && !aligned_audio.empty()) {
-            saveDebugAudioFile(aligned_audio, true);
+            const auto path = m_debug_files.save(aligned_audio, m_logId.c_str());
+            if (!path.empty()) {
+                notifyPlaybackFile(path);
+            }
         }
         if (!converted.empty()) {
             m_response_audio_done = false;
@@ -515,95 +512,22 @@ class AudioStreamer {
         return out_buffer;
     }
 
-    // WAV fields and PCM samples use host byte order; supported deployments are little-endian.
-    std::string createWavFromRaw(const std::string& rawAudio) {
-        const uint16_t numChannels = 1;
-        const uint16_t bitsPerSample = 16;
-        const uint16_t audioFormat = 1;
-        const uint32_t formatChunkSize = 16;
-        const uint32_t byteRate = m_playback_input_rate * numChannels * bitsPerSample / 8;
-        const uint16_t blockAlign = numChannels * bitsPerSample / 8;
-        const uint32_t dataSize = static_cast<uint32_t>(rawAudio.size());
-        const uint32_t chunkSize = 36 + dataSize;
-
-        std::ostringstream wavStream;
-
-        wavStream.write("RIFF", 4);
-        wavStream.write(reinterpret_cast<const char *>(&chunkSize), 4);
-        wavStream.write("WAVE", 4);
-
-        wavStream.write("fmt ", 4);
-        wavStream.write(reinterpret_cast<const char *>(&formatChunkSize), 4);
-        wavStream.write(reinterpret_cast<const char *>(&audioFormat), 2);
-        wavStream.write(reinterpret_cast<const char *>(&numChannels), 2);
-        wavStream.write(reinterpret_cast<const char *>(&m_playback_input_rate), 4);
-        wavStream.write(reinterpret_cast<const char *>(&byteRate), 4);
-        wavStream.write(reinterpret_cast<const char *>(&blockAlign), 2);
-        wavStream.write(reinterpret_cast<const char *>(&bitsPerSample), 2);
-
-        wavStream.write("data", 4);
-        wavStream.write(reinterpret_cast<const char *>(&dataSize), 4);
-        wavStream.write(rawAudio.data(), dataSize);
-
-        return wavStream.str();
-    }
-
-    // Returns the created file path, or an empty string on failure (no event is fired then)
-    std::string saveDebugAudioFile(const std::string& rawAudio, bool notifyPlaybackEvent = false) {
-        // Build the path as a std::string so a long temp dir or session id cannot be truncated
-        // into a colliding name by a fixed-size buffer
-        std::string filePath = std::string(SWITCH_GLOBAL_dirs.temp_dir) + SWITCH_PATH_SEPARATOR + m_sessionId +
-                               (m_streamName == STREAM_DEFAULT_NAME ? "" : "_" + m_streamName) + "_" +
-                               std::to_string(m_playFile++) + ".tmp.wav";
-
-        // The file holds call audio and lives in a possibly shared temp dir: create it exclusively
-        // with owner-only permissions, without following symlinks or overwriting existing files
-        int fd = open(filePath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
-        if (fd < 0) {
-            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "(%s) saveDebugAudioFile - cannot create %s: %s\n",
-                              m_logId.c_str(), filePath.c_str(), strerror(errno));
-            return "";
+    void notifyPlaybackFile(const std::string& filePath) {
+        switch_core_session_t *psession = switch_core_session_locate(m_sessionId.c_str());
+        if (!psession) {
+            return;
         }
-        // Track the file as soon as it exists so cleanup removes it even on a failed write
-        m_Files.insert(filePath);
-
-        std::string wavData = createWavFromRaw(rawAudio);
-        size_t written = 0;
-        while (written < wavData.size()) {
-            ssize_t n = write(fd, wavData.data() + written, wavData.size() - written);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-                                  "(%s) saveDebugAudioFile - write to %s failed: %s\n", m_logId.c_str(),
-                                  filePath.c_str(), strerror(errno));
-                close(fd);
-                return "";
+        cJSON *payload = cJSON_CreateObject();
+        if (payload) {
+            cJSON_AddStringToObject(payload, "file", filePath.c_str());
+            char *jsonString = cJSON_PrintUnformatted(payload);
+            if (jsonString) {
+                m_notify(psession, m_streamName.c_str(), EVENT_PLAY, jsonString);
+                std::free(jsonString);
             }
-            written += static_cast<size_t>(n);
+            cJSON_Delete(payload);
         }
-        close(fd);
-
-        if (notifyPlaybackEvent) {
-            switch_core_session_t *psession = switch_core_session_locate(m_sessionId.c_str());
-            if (!psession) {
-                return filePath;
-            }
-            cJSON *payload = cJSON_CreateObject();
-            if (payload) {
-                cJSON_AddStringToObject(payload, "file", filePath.c_str());
-                char *jsonString = cJSON_PrintUnformatted(payload);
-                if (jsonString) {
-                    m_notify(psession, m_streamName.c_str(), EVENT_PLAY, jsonString);
-                    std::free(jsonString);
-                }
-                cJSON_Delete(payload);
-            }
-            switch_core_session_rwunlock(psession);
-        }
-
-        return filePath;
+        switch_core_session_rwunlock(psession);
     }
 
     void handleSpeechStarted(switch_core_session_t *session) {
@@ -649,7 +573,7 @@ class AudioStreamer {
         auto resampled = convertRawAudio(raw_audio, m_disable_audiofiles ? nullptr : &aligned_audio);
         bool notify_play = false;
         if (!m_disable_audiofiles && !aligned_audio.empty()) {
-            const std::string file_path = saveDebugAudioFile(aligned_audio);
+            const std::string file_path = m_debug_files.save(aligned_audio, m_logId.c_str());
             if (!file_path.empty()) {
                 cJSON *json_file = cJSON_CreateString(file_path.c_str());
                 if (json_file) {
@@ -805,12 +729,6 @@ class AudioStreamer {
         return webSocket.sendBinary(ix::IXWebSocketSendData(reinterpret_cast<const char *>(buffer), len)).success;
     }
 
-    void deleteFiles() {
-        for (const auto& fileName : m_Files) {
-            std::remove(fileName.c_str());
-        }
-    }
-
     void request_playback_clear() {
         m_playback_clear_gen.fetch_add(1, std::memory_order_release);
     }
@@ -821,8 +739,7 @@ class AudioStreamer {
     responseHandler_t m_notify;
     ix::WebSocket webSocket;
     bool m_suppress_log;
-    int m_playFile;
-    std::unordered_set<std::string> m_Files;
+    audio_stream::DebugAudioFiles m_debug_files;
 
     uint32_t m_playback_input_rate;
     uint32_t m_playback_output_rate;
